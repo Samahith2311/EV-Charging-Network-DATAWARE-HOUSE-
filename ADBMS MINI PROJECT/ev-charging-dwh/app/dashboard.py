@@ -287,7 +287,7 @@ elif page == PAGES[4]:
         )
         fig.update_layout(margin={"r":0,"t":40,"l":0,"b":0},
                           height=600, paper_bgcolor="#0E1117")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
         st.caption(f"{len(sdf)} stations. Real BEE data + synthetic.")
     else:
         st.info("No station data. Run ingestion first.")
