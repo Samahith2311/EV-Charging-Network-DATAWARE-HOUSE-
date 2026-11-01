@@ -286,8 +286,11 @@ elif page == PAGES[4]:
             title=f"EV Charging Stations — {state_filter}",
         )
         fig.update_layout(margin={"r":0,"t":40,"l":0,"b":0},
-                          height=600, paper_bgcolor="#0E1117")
-        st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+                          height=600, paper_bgcolor="#0E1117",
+                          dragmode="zoom")
+        st.plotly_chart(fig, use_container_width=True,
+                        config={"scrollZoom": True, "displayModeBar": True,
+                                "modeBarButtonsToAdd": ["zoomin2d", "zoomout2d"]})
         st.caption(f"{len(sdf)} stations. Real BEE data + synthetic.")
     else:
         st.info("No station data. Run ingestion first.")
