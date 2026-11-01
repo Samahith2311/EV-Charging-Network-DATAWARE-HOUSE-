@@ -281,7 +281,7 @@ elif page == PAGES[4]:
             hover_data={"city":True,"operator":True,"max_kw":True,
                         "connectors":True,"lat":False,"lon":False},
             color_discrete_map={"active":ACCENT,"inactive":WARNING,"maintenance":DANGER},
-            mapbox_style="carto-darkmatter",
+            mapbox_style="open-street-map",
             zoom=4.5, center={"lat":20.5,"lon":78.9},
             title=f"EV Charging Stations — {state_filter}",
         )
