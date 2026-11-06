@@ -1,12 +1,13 @@
 """
 Query-optimisation experiment: 3 heavy queries x 4 configurations, before/after EXPLAIN.
 
-    python -m pipelines.experiment
+    python scripts/run_experiment.py
 
   A  baseline            : copy of charging_sessions with NO secondary indexes
   B  + indexes           : same copy + compound/covering indexes
   C  + time partitioning : charging_sessions_ts (time-series collection, bucketed by time)
   D  + materialized view : mv_* collections (pre-aggregated by $merge)
+  V  on-demand view      : db.createView (query 1 only; stores the pipeline, not the result)
 
 Per (query, config): 1 warm-up, then 5 runs.
   exec_ms          = mean wall-clock of the full aggregate (includes network + client decode)
@@ -14,19 +15,21 @@ Per (query, config): 1 warm-up, then 5 runs.
                      (this server version reports no planningTimeMillis for aggregates; includes ~1 ms round trip)
   stage, docs_examined, keys_examined = from explain("executionStats")
   docs_returned    = rows the query returns
-Output: reports/perf_results.csv, reports/perf_results.png
+Output: report/results/perf_results.csv, report/results/perf_results.png
 """
 import os
+import sys
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from pymongo import MongoClient, ASCENDING
 from dotenv import load_dotenv
 import pandas as pd
 import plotly.express as px
-from pipelines.views import refresh_all_views, build_timeseries_collection
+from pipelines.views import refresh_all_views, build_timeseries_collection, build_on_demand_view
 
 load_dotenv()
 RUNS = 5
-OUT = "reports"
+OUT = "report/results"
 BASE = "exp_base"
 MONTH = (2024, 6)   # month used by the hourly-load query
 
@@ -68,6 +71,9 @@ QUERIES = {
         "D": ("mv_station_utilization", [{"$sort": {"sessions": -1}}, {"$limit": 10}]),
     },
 }
+
+_VIEW_Q1 = [{"$group": {"_id": {"y": "$_id.year", "m": "$_id.month", "city": "$_id.city"},
+                         "revenue": {"$sum": "$revenue_inr"}}}, {"$sort": {"_id": 1}}]
 
 # covering indexes tuned to the three queries (config B)
 B_INDEXES = [
@@ -131,11 +137,31 @@ def run(db):
         for qname, per_cfg in QUERIES.items():
             coll, pipeline = per_cfg[config]
             rows.append({"query": qname, "config": config, **measure(db, coll, pipeline)})
+    build_on_demand_view(db)
+    rows.append({"query": "monthly_revenue_per_city", "config": "V", **measure(db, "v_monthly_revenue", _VIEW_Q1)})
     db[BASE].drop()
     df = pd.DataFrame(rows)
     base = df[df.config == "A"].set_index("query")["exec_ms"]
     df["speedup_vs_A"] = df.apply(lambda r: round(base[r["query"]] / max(r["exec_ms"], 0.01), 1), axis=1)
     return df
+
+
+def pruning_evidence(db):
+    """Prove time-range pruning: units (time-series buckets / documents) examined for ranges of growing size."""
+    from datetime import datetime
+    ts = db["system.buckets.charging_sessions_ts"]
+    total = ts.count_documents({})
+    rows = []
+    for label, lo, hi in [("1 day", datetime(2024, 6, 1), datetime(2024, 6, 2)),
+                          ("1 month", datetime(2024, 6, 1), datetime(2024, 7, 1)),
+                          ("1 year", datetime(2024, 1, 1), datetime(2025, 1, 1)),
+                          ("all (3 years)", datetime(2022, 1, 1), datetime(2025, 1, 1))]:
+        pipe = [{"$match": {"start_time": {"$gte": lo, "$lt": hi}}}, {"$count": "n"}]
+        e = parse_explain(db.command({"explain": {"aggregate": "charging_sessions_ts", "pipeline": pipe, "cursor": {}},
+                                      "verbosity": "executionStats"}))
+        rows.append({"time_range": label, "stage": e["stage"], "buckets_examined": e["docs_examined"],
+                     "buckets_total": total, "pct_of_collection": round(100 * e["docs_examined"] / total, 1)})
+    return pd.DataFrame(rows)
 
 
 def main():
@@ -148,6 +174,9 @@ def main():
                  title="Query time by configuration (A baseline, B indexes, C time-series, D materialized view)")
     fig.write_image(f"{OUT}/perf_results.png", width=1100, height=550)
     print(df.to_string(index=False))
+    pr = pruning_evidence(db)
+    pr.to_csv(f"{OUT}/pruning_evidence.csv", index=False)
+    print("\nTime-range pruning on charging_sessions_ts:\n" + pr.to_string(index=False))
     print("\nSpeed-up of D vs A:", df[df.config == "D"].set_index("query")["speedup_vs_A"].to_dict())
 
 

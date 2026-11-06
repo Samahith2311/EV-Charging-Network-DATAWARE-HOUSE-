@@ -62,9 +62,18 @@ Every PostgreSQL requirement has a MongoDB equivalent:
 | Materialized views | aggregation ending in `$merge` (`pipelines/views.py`) |
 | Partitioning | time-series collection `charging_sessions_ts` |
 | Bitmap indexes | compound and partial indexes: [docs/bitmap_note.md](docs/bitmap_note.md) |
-| EXPLAIN before/after | `pipelines/experiment.py` |
+| EXPLAIN before/after | `scripts/run_experiment.py` |
 
+Honest MongoDB-vs-SQL differences: [docs/mongodb_vs_sql.md](docs/mongodb_vs_sql.md).
 Answers to likely viva questions: [docs/viva_qa.md](docs/viva_qa.md).
+
+## Results summary
+From the final run (`report/results/`; timings are noisy single-machine numbers):
+- 75,000 sessions stored, 0 rejected; failed + interrupted = 2.3%; 206 faults detected by the 3-in-24h rule.
+- Materialized views were 12x to 84x faster than the unindexed baseline in the last run (27x, 12.7x, 84.1x).
+  Indexes helped the one-month range query most (11.7x); the time-series collection helped only time-range
+  queries (a 1-day range examines 3.2% of buckets) and was slower on full-history scans.
+- 24 automated tests pass (`python -m pytest tests -q`).
 
 ## Setup (Windows)
 
@@ -88,15 +97,15 @@ python -m pipelines.warehouse                             # dim_time, time_key, 
 python -m ingestion.ingest_real --consumption-only        # Hyderabad TSSPDCL + BESCOM (needs internet)
 python -m pipelines.materialize                           # analytics_summary
 python -m pipelines.views                                 # mv_* views + charging_sessions_ts
-python -m pipelines.experiment                            # reports/perf_results.csv + .png
-python scripts/business_answers.py                        # reports/business_answers.md + CSVs
+python scripts/run_experiment.py                            # report/results/perf_results.csv + .png
+python scripts/business_questions.py                        # report/results/business_answers.md + CSVs
 streamlit run app/dashboard.py                            # dashboard
 ```
 
 Rebuild only the sessions (keeps the real stations): `python -m data_generator.generate_sessions --regen-sessions`.
-Rejected rows are logged to `reports/load_rejects.log`.
+Rejected rows are logged to `report/results/load_rejects.log`.
 
-Viva demo of the trigger: `python scripts/demo_triggers.py` (then `--cleanup`).
+Viva demo of the trigger: `python scripts/demo_trigger.py` (then `--cleanup`).
 For the real Change Stream, convert MongoDB to a single-node replica set:
 [docs/replica_set.md](docs/replica_set.md). Without it the same rule runs as an app-level fallback.
 
@@ -110,19 +119,19 @@ data_generator/         synthetic dimensions + sessions (realism rules, reject l
 db/schema.py            validators and indexes
 ingestion/              BEE stations, TSSPDCL and BESCOM consumption
 pipelines/
-  olap.py               roll_up, drill_down, slice_, dice, pivot, cube, mom_growth, business helpers
-  active.py             calc_cost, insert_session, fault trigger (SCD2), resolve_fault, archive
+  olap.py               roll_up, drill_down, slice, dice, pivot, cube_like, month_over_month_growth, downtime_vs_sessions
+  active.py             calc_cost, insert_session, fault rule (SCD2), resolve_fault, archive (used via services/)
   fault_detection.py    Change Stream monitor + scan fallback
   spatial.py            nearest_charger ($geoNear, ACTIVE stations only)
   warehouse.py          dim_time, time_key, fact_station_downtime
   views.py              materialized views, time-series collection
   materialize.py        analytics_summary ($merge)
-  experiment.py         3 queries x 4 configurations, explain + timings
-scripts/                demo_triggers.py, business_answers.py
+services/session_service.py   insert_session, resolve_fault, update_station_status, archive, refresh views
+scripts/                demo_trigger.py, business_questions.py, run_experiment.py
 tests/                  pytest suite
 docs/                   schema, replica set, bitmap note, viva Q&A
 report/                 report chapters
-reports/                generated outputs (CSV, PNG, markdown)
+report/results/        generated outputs (CSV, PNG, markdown)
 ```
 
 ## Screenshots
@@ -131,4 +140,4 @@ Add screenshots here after running the dashboard:
 - `docs/img/drilldown.png`: Time Analytics drill-down
 - `docs/img/map.png`: map coloured by utilization
 - `docs/img/performance.png`: Performance page
-- `docs/img/demo_triggers.png`: terminal output of `scripts/demo_triggers.py`
+- `docs/img/demo_trigger.png`: terminal output of `scripts/demo_trigger.py`

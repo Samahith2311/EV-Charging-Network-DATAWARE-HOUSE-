@@ -13,6 +13,7 @@ from pymongo.errors import PyMongoError
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from db.schema import create_schema
 from pipelines import olap
+from services.session_service import update_station_status
 from pipelines.active import (calc_cost, DEFAULT_TARIFFS, insert_session, apply_fault_rule, resolve_fault,
                               archive_old_sessions)
 from pipelines.spatial import nearest_charger
@@ -209,8 +210,8 @@ def test_drill_down_goes_one_level_finer(cube_db):
 
 
 def test_slice_and_dice(cube_db):
-    assert sum(r["sessions"] for r in olap.slice_(cube_db, "Pune")) == 3
-    assert olap.slice_(cube_db, "Mumbai") == []
+    assert sum(r["sessions"] for r in olap.slice(cube_db, "Pune")) == 3
+    assert olap.slice(cube_db, "Mumbai") == []
     both = olap.dice(cube_db, ["Pune", "Bangalore"], ["DC_CCS2", "Bharat_AC001"])
     assert sum(r["sessions"] for r in both) == 4
     wk = olap.dice(cube_db, ["Pune", "Bangalore"], ["DC_CCS2", "Bharat_AC001"], weekend=True)
@@ -225,7 +226,7 @@ def test_pivot_has_city_columns(cube_db):
 
 
 def test_cube_has_all_grouping_sets_and_consistent_totals(cube_db):
-    rows = olap.cube(cube_db)
+    rows = olap.cube_like(cube_db)
     assert len({r["grouping"] for r in rows}) == 8                          # 2^3 grouping sets
     grand = [r for r in rows if r["grouping"] == "grand_total"]
     assert len(grand) == 1 and grand[0]["sessions"] == 4
@@ -236,7 +237,7 @@ def test_cube_has_all_grouping_sets_and_consistent_totals(cube_db):
 
 
 def test_mom_growth_uses_previous_month(cube_db):
-    g = {(r["_id"]["y"], r["_id"]["m"]): r for r in olap.mom_growth(cube_db)}
+    g = {(r["_id"]["y"], r["_id"]["m"]): r for r in olap.month_over_month_growth(cube_db)}
     assert g[(2023, 12)]["mom_pct"] is None                                 # first month has no previous
     assert g[(2024, 1)]["energy_kwh"] == 200 and g[(2024, 1)]["mom_pct"] == 1900.0   # 10 -> 200 kWh
     assert g[(2024, 2)]["mom_pct"] == -25.0                                 # 200 -> 150 kWh
@@ -252,3 +253,69 @@ def test_archive_moves_only_old_sessions(cube_db):
     assert archive_old_sessions(cube_db, months=1, as_of=as_of) == 3
     assert cube_db.charging_sessions.count_documents({}) == 1
     assert cube_db.sessions_archive.count_documents({}) == 3
+
+
+# ── galaxy join, service procedure, load counts ─────────────────────────────
+
+def test_downtime_vs_sessions_joins_both_facts(cube_db):
+    sid = cube_db.stations.find_one({"name": "A"})["_id"]
+    cube_db.fact_station_downtime.insert_one({"station_id": sid, "connector_id": None, "city": "Pune",
+        "start_time": datetime(2024, 1, 3, 20), "end_time": datetime(2024, 1, 4, 8),
+        "duration_hours": 12.0, "cause": "repeated_failure", "is_open": False})
+    row = next(r for r in olap.downtime_vs_sessions(cube_db) if r["_id"] == {"city": "Pune", "y": 2024, "m": 1})
+    assert row["sessions"] == 2 and row["downtime_hours"] == 12.0 and row["faults"] == 1
+
+
+def test_update_station_status_is_scd2(db):
+    sid, _ = add_station(db, "A", 73.85, 18.52)
+    assert update_station_status(db, sid, "maintenance", at=datetime(2024, 1, 1)) is True
+    assert update_station_status(db, sid, "maintenance") is False                    # unchanged -> no new row
+    assert update_station_status(db, sid, "active", at=datetime(2024, 2, 1)) is True
+    rows = list(db.station_status_history.find({"station_id": sid}).sort("valid_from", 1))
+    assert [r["status"] for r in rows] == ["maintenance", "active"]
+    assert rows[0]["valid_to"] == rows[1]["valid_from"] and rows[1]["valid_to"] is None
+    with pytest.raises(ValueError):
+        update_station_status(db, sid, "exploded")
+
+
+def test_insert_session_derives_duration(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    veh, usr = db.vehicles.find_one()["_id"], db.users.find_one()["_id"]
+    t0 = datetime(2024, 5, 1, 10, 0)
+    sess_id, _ = insert_session(db, {"station_id": sid, "connector_id": cid, "vehicle_id": veh, "user_id": usr,
+        "start_time": t0, "end_time": t0 + timedelta(minutes=45), "energy_kwh": 5.0, "status": "completed",
+        "location": {"type": "Point", "coordinates": [73.85, 18.52]}, "station_city": "Pune", "connector_type": "DC_CCS2"})
+    assert db.charging_sessions.find_one({"_id": sess_id})["duration_min"] == 45.0
+
+
+def test_loader_counts_real_inserts_and_logs_rejects(db, tmp_path, monkeypatch):
+    """insert_logged must return the REAL number stored (validator rejections are logged, not counted)."""
+    import data_generator.generate_sessions as g
+    monkeypatch.setattr(g, "REJECT_LOG", str(tmp_path / "rejects.log"))
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    docs = g.gen_vehicles(20)
+    docs[3]["battery_kwh"] = 0          # violates validator minimum 1
+    docs[7]["battery_kwh"] = -5
+    stored = g.insert_logged(db["vehicles"], docs, "vehicles")
+    assert stored == 18 and db.vehicles.count_documents({"battery_kwh": {"$in": [0, -5]}}) == 0
+    log = open(tmp_path / "rejects.log").read()
+    assert log.count("vehicles") == 2 and "code=121" in log        # 121 = document failed validation
+
+
+def test_generator_produces_requested_count_and_fault_targets():
+    import numpy as np
+    import data_generator.generate_sessions as g
+    g._CTX.clear()
+    syn = g.gen_stations(25)                                             # 200 stations, as in the real run
+    conns = g.gen_connectors(syn)
+    veh = g.gen_vehicles(5); usr = g.gen_users(5)
+    tariffs = [{"_id": ObjectId(), "name": n, "peak_rate": v["peak_rate"], "offpeak_rate": v["offpeak_rate"]}
+               for n, v in DEFAULT_TARIFFS.items()]
+    docs = g.gen_sessions(20000, syn, conns, veh, usr, tariffs)
+    assert len(docs) == 20000                                            # generated count == requested count
+    assert all(d["time_key"] == int(d["start_time"].strftime("%Y%m%d%H")) for d in docs)
+    bad = [d for d in docs if d["status"] in ("failed", "interrupted")]
+    assert 0.01 * len(docs) < len(bad) < 0.06 * len(docs)                # spec: 2-3% failed/interrupted (loose bound)
+    from collections import Counter
+    worst = sum(n for _, n in Counter(d["connector_id"] for d in bad).most_common(g.N_PROBLEM_CONNECTORS))
+    assert worst >= 0.7 * len(bad)                                       # failures cluster on the problem connectors

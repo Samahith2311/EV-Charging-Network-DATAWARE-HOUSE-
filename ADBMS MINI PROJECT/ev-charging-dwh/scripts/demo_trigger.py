@@ -4,8 +4,8 @@ Viva demo: the active-database trigger, live.
 Inserts 3 failing sessions on one healthy connector and prints the fault log and the
 station's status history (SCD Type 2) before and after.
 
-    python scripts/demo_triggers.py             # run the demo
-    python scripts/demo_triggers.py --cleanup   # undo everything the demo created
+    python scripts/demo_trigger.py             # run the demo
+    python scripts/demo_trigger.py --cleanup   # undo everything the demo created
 
 Replica set running  -> sessions are inserted raw and the Change Stream monitor reacts.
 Standalone MongoDB   -> the app-level insert path (insert_session) applies the same rule.
@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from datetime import datetime, timedelta, timezone
 from pymongo import MongoClient
 from dotenv import load_dotenv
-from pipelines.active import insert_session, resolve_fault
+from services.session_service import insert_session, resolve_fault
 from pipelines.fault_detection import start_background_monitor, is_replica_set
 
 load_dotenv()

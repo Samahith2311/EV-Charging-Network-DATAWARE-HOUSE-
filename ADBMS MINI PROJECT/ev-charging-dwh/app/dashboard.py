@@ -595,7 +595,7 @@ elif page == PAGES[6]:
     st.caption("Real MongoDB executionStats — index vs collection scan benchmarks.")
 
     st.subheader("Optimisation experiment (A baseline, B indexes, C time-series, D materialized view)")
-    perf_csv = os.path.join(os.path.dirname(__file__), "..", "reports", "perf_results.csv")
+    perf_csv = os.path.join(os.path.dirname(__file__), "..", "report", "results", "perf_results.csv")
     if os.path.exists(perf_csv):
         pr = pd.read_csv(perf_csv)
         st.dataframe(pr, use_container_width=True)
@@ -604,7 +604,7 @@ elif page == PAGES[6]:
         figp.update_layout(**_chart_layout())
         st.plotly_chart(figp, use_container_width=True)
     else:
-        st.info("No results yet. Run: python -m pipelines.experiment")
+        st.info("No results yet. Run: python scripts/run_experiment.py")
     st.divider()
 
     if st.button("Run Performance Benchmarks"):

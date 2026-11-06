@@ -122,12 +122,14 @@ def resolve_fault(db, fault_id, at=None):
 def insert_session(db, doc, fire_rule=True):
     """
     The insert path for sessions (BEFORE INSERT trigger + AFTER INSERT trigger):
-    derives time_key, tariff_id/tariff_rate and cost_inr via calc_cost, inserts,
+    derives time_key, duration_min, tariff_id/tariff_rate and cost_inr via calc_cost, inserts,
     then runs the fault rule for failed/interrupted sessions.
     Returns (session_id, fault_id_or_None).
     """
     doc = dict(doc)
     doc.setdefault("time_key", int(doc["start_time"].strftime("%Y%m%d%H")))
+    if doc.get("duration_min") is None and doc.get("end_time"):   # BEFORE-insert: derive duration
+        doc["duration_min"] = round((doc["end_time"] - doc["start_time"]).total_seconds() / 60, 1)
     if "connector_type" not in doc:
         c = db["connectors"].find_one({"_id": doc["connector_id"]}, {"type": 1})
         doc["connector_type"] = c["type"]

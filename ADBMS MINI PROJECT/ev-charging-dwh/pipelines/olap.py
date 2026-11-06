@@ -233,7 +233,7 @@ def drill_down(db, year, month=None, day=None):
     return roll_up(db, unit, {"start_time": {"$gte": lo, "$lt": hi}})
 
 
-def slice_(db, city="Pune"):
+def slice(db, city="Pune"):
     """OLAP SLICE: fix ONE dimension (city = Pune) and keep the rest (monthly totals)."""
     return roll_up(db, "month", {"station_city": city})
 
@@ -262,15 +262,15 @@ def pivot_hour_by_city(db):
         {"$sort": {"hour": 1}}])
 
 
-def cube(db, dims=("city", "connector_type", "vehicle_type")):
+def cube_like(db, dims=("city", "connector_type", "vehicle_model")):
     """CUBE / ROLLUP / GROUPING SETS equivalent: every combination of the dimensions
     (2^n grouping sets, incl. the grand total). A rolled-up dimension is null = 'ALL'.
-    vehicle_type is derived: battery < 10 kWh = 2W, else 4W. One $facet branch per grouping set."""
-    field = {"city": "$station_city", "connector_type": "$connector_type", "vehicle_type": "$vtype"}
+    vehicle_model = make + model of the vehicle. One $facet branch per grouping set."""
+    field = {"city": "$station_city", "connector_type": "$connector_type", "vehicle_model": "$vmodel"}
     pre = [{"$match": {"status": "completed"}},
            {"$lookup": {"from": "vehicles", "localField": "vehicle_id", "foreignField": "_id",
-                        "as": "v", "pipeline": [{"$project": {"battery_kwh": 1}}]}},
-           {"$addFields": {"vtype": {"$cond": [{"$lt": [{"$first": "$v.battery_kwh"}, 10]}, "2W", "4W"]}}}]
+                        "as": "v", "pipeline": [{"$project": {"make": 1, "model": 1}}]}},
+           {"$addFields": {"vmodel": {"$concat": [{"$first": "$v.make"}, " ", {"$first": "$v.model"}]}}}]
     facets, names = {}, []
     for r in range(len(dims) + 1):
         for sub in combinations(dims, r):
@@ -289,7 +289,7 @@ def cube(db, dims=("city", "connector_type", "vehicle_type")):
                                        x["grouping"], -x["sessions"]))
 
 
-def mom_growth(db, by_city=False):
+def month_over_month_growth(db, by_city=False):
     """Month-over-month energy growth (time-series analysis) using $setWindowFields + $shift:
     mom_pct = (energy - previous month's energy) / previous * 100."""
     gid = {"y": {"$year": "$start_time"}, "m": {"$month": "$start_time"}}
@@ -378,3 +378,21 @@ def failure_rate_by_connector(db, min_sessions=30, limit=10):
         {"$match": {"sessions": {"$gte": min_sessions}}},
         {"$addFields": {"failure_rate_pct": {"$round": [{"$multiply": [{"$divide": ["$failures", "$sessions"]}, 100]}, 1]}}},
         {"$sort": {"failure_rate_pct": -1}}, {"$limit": limit}])
+
+
+def downtime_vs_sessions(db):
+    """GALAXY query: joins both fact tables (charging_sessions and fact_station_downtime) on their
+    shared dimensions (city, year, month of dim_time). $unionWith stacks the two facts at the same
+    grain, then one $group merges them. availability_pct = share of hours in the month not lost to downtime
+    (city-level, so it is indicative: downtime hours / (stations x hours in month))."""
+    key = {"city": None, "y": {"$year": "$start_time"}, "m": {"$month": "$start_time"}}
+    sess_key = {**key, "city": "$station_city"}
+    down_key = {**key, "city": "$city"}
+    return _agg(db, [
+        {"$group": {"_id": sess_key, "sessions": {"$sum": 1}, "failures": {"$sum": {"$cond": [
+            {"$in": ["$status", ["failed", "interrupted"]]}, 1, 0]}}}},
+        {"$unionWith": {"coll": "fact_station_downtime", "pipeline": [
+            {"$group": {"_id": down_key, "faults": {"$sum": 1}, "downtime_hours": {"$sum": "$duration_hours"}}}]}},
+        {"$group": {"_id": "$_id", "sessions": {"$sum": "$sessions"}, "failures": {"$sum": "$failures"},
+                    "faults": {"$sum": "$faults"}, "downtime_hours": {"$sum": "$downtime_hours"}}},
+        {"$sort": {"_id.city": 1, "_id.y": 1, "_id.m": 1}}])

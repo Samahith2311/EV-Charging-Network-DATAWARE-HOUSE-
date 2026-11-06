@@ -50,6 +50,17 @@ def refresh_all_views(db):
     return out
 
 
+def build_on_demand_view(db):
+    """
+    Contrast with the materialized views above: db.createView stores only the PIPELINE.
+    Every read re-runs the aggregation on charging_sessions, so it is always fresh but no faster
+    than the raw query. (A materialized view stores the RESULT and must be refreshed.)
+    """
+    db.drop_collection("v_monthly_revenue")
+    db.create_collection("v_monthly_revenue", viewOn="charging_sessions", pipeline=VIEWS["mv_monthly_revenue"])
+    return "v_monthly_revenue"
+
+
 def build_timeseries_collection(db):
     """
     Partitioning equivalent: charging_sessions_ts, a MongoDB time-series collection.
@@ -74,3 +85,4 @@ if __name__ == "__main__":
     db = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"))[os.getenv("DB_NAME", "ev_charging_dw")]
     print("views:", refresh_all_views(db))
     print("charging_sessions_ts docs:", build_timeseries_collection(db))
+    print("on-demand view:", build_on_demand_view(db))

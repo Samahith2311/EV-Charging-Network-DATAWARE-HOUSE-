@@ -53,8 +53,8 @@ Expected output: `rs0`.
 
 ## 6. Use it
 ```powershell
-python scripts/demo_triggers.py             # now prints "mode: Change Stream (replica set)"
-python scripts/demo_triggers.py --cleanup
+python scripts/demo_trigger.py             # now prints "mode: Change Stream (replica set)"
+python scripts/demo_trigger.py --cleanup
 ```
 
 ## Fallback without a replica set

@@ -168,4 +168,24 @@ A MongoDB time-series collection (`timeField: start_time`, `metaField: meta`
 because the server already stores it as time-bucketed, compressed blocks and prunes buckets by
 time, so queries need no routing across monthly collections and there is one name to query.
 Measured effect: good for time-range queries, no help for full-history scans
-(`reports/perf_results.csv`, config C).
+(`report/results/perf_results.csv`, config C).
+
+## Why dimensions are partly denormalized into sessions
+`charging_sessions` carries copies of `station_city`, `connector_type`, `tariff_rate`, `location` and `time_key`
+although they also live in the dimensions. Reasons: (1) almost every OLAP query groups by city or connector
+type, and copying them avoids a `$lookup` per session (75,000 lookups per query); (2) it lets compound
+indexes cover the filter and the group key (see the covering indexes in `scripts/run_experiment.py`);
+(3) MongoDB documents are read whole, so extra short fields are cheap. Costs: the copies can go stale if a
+dimension changes (stations rarely move; a city or connector-type change would need a backfill), more
+storage, and no foreign-key enforcement. Attributes that change and need history (station status) are kept
+in a separate SCD2 collection and joined only when needed. Fully denormalized would be a "one big
+collection"; fully normalized would need `$lookup` everywhere; this is the middle path.
+
+## Querying across both facts (galaxy)
+`olap.downtime_vs_sessions(db)` stacks both facts at the shared grain (city x year x month) with
+`$unionWith` and merges them with one `$group`, returning sessions, failures, faults and downtime hours per
+city-month (288 rows: 8 cities x 36 months).
+
+## On-demand view
+`v_monthly_revenue` (`db.createView`) holds the same pipeline as `mv_monthly_revenue` but no data; see
+`scripts/run_experiment.py` config V for the measured difference.

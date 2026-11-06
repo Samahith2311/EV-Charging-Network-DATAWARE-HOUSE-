@@ -264,7 +264,7 @@ def gen_sessions(n, stations, connectors, vehicles, users, tariffs):
         })
     return docs
 
-REJECT_LOG = "reports/load_rejects.log"
+REJECT_LOG = "report/results/load_rejects.log"
 
 def insert_logged(coll, docs, label):
     """insert_many that never aborts: rejected docs are logged, count of inserted returned."""
@@ -353,16 +353,20 @@ def main():
         needed = args.sessions - existing
         print(f"Generating {needed:,} sessions (batch 5000)...")
         BATCH = 5_000
-        total = existing
-        while total < args.sessions:
+        total, rejected, tries = existing, 0, 0
+        while total < args.sessions and tries < 100:     # count REAL inserts; replace rejected docs
+            tries += 1
             sz    = min(BATCH, args.sessions - total)
             batch = gen_sessions(sz, stations, connectors, vehicles, users, tariffs)
-            insert_logged(db["charging_sessions"], batch, "charging_sessions")
-            total += sz
+            ok    = insert_logged(db["charging_sessions"], batch, "charging_sessions")
+            total += ok
+            rejected += sz - ok
             print(f"  {total:,}/{args.sessions:,}", end="\r", flush=True)
         stored = db["charging_sessions"].count_documents({})
         print(f"\ncharging_sessions: target {args.sessions:,}, stored {stored:,}, "
-              f"rejected {args.sessions - stored:,} (see {REJECT_LOG})")
+              f"rejected and replaced {rejected:,} (see {REJECT_LOG})")
+        if stored < args.sessions:
+            print(f"  WARNING: only {stored:,} of {args.sessions:,} stored; check the reject log")
         print("  status mix:", {d["_id"]: d["n"] for d in db["charging_sessions"].aggregate(
             [{"$group": {"_id": "$status", "n": {"$sum": 1}}}])})
 

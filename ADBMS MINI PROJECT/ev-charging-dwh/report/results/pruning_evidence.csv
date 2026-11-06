@@ -1,0 +1,5 @@
+time_range,stage,buckets_examined,buckets_total,pct_of_collection
+1 day,CLUSTERED_IXSCAN,541,16985,3.2
+1 month,CLUSTERED_IXSCAN,1015,16985,6.0
+1 year,CLUSTERED_IXSCAN,6699,16985,39.4
+all (3 years),CLUSTERED_IXSCAN,16985,16985,100.0
