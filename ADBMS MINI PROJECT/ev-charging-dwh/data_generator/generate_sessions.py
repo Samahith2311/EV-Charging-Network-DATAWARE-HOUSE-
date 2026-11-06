@@ -301,11 +301,6 @@ def main():
         print("charging_sessions + charger_faults cleared.")
         for s in db["stations"].find({"source": "synthetic", "station_type": {"$exists": False}}, {"_id": 1}):
             db["stations"].update_one({"_id": s["_id"]}, {"$set": {"station_type": random.choice(STATION_TYPES)}})
-        if not db["stations"].count_documents({"source": "synthetic"}):
-            syn = gen_stations(25)
-            insert_logged(db["stations"], syn, "stations")
-            insert_logged(db["connectors"], gen_connectors(syn), "connectors")
-            print(f"synthetic stations added: {len(syn)}")
         short = 500 - db["vehicles"].count_documents({})
         if short > 0:
             insert_logged(db["vehicles"], gen_vehicles(short), "vehicles")
@@ -336,6 +331,12 @@ def main():
             continue
         n_ok = insert_logged(coll, docs, name)
         print(f"  {name}: {n_ok}/{len(docs)} docs")
+
+    if not db["stations"].count_documents({"source": "synthetic"}):   # e.g. real BEE stations were ingested first
+        syn = gen_stations(25)
+        insert_logged(db["stations"], syn, "stations")
+        insert_logged(db["connectors"], gen_connectors(syn), "connectors")
+        print(f"  synthetic stations added: {len(syn)}")
 
     # reload dims from DB
     stations   = list(db["stations"].find())
