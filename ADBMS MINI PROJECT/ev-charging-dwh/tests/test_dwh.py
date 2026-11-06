@@ -1,0 +1,254 @@
+"""
+Tests: cost calculation, fault trigger logic (SCD2), nearest_charger, OLAP operations.
+They run against a throwaway database (ev_test_<random>) on the local MongoDB and drop it afterwards.
+    python -m pytest tests -q
+"""
+import os, sys, uuid
+from datetime import datetime, timedelta
+import pytest
+from bson import ObjectId
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from db.schema import create_schema
+from pipelines import olap
+from pipelines.active import (calc_cost, DEFAULT_TARIFFS, insert_session, apply_fault_rule, resolve_fault,
+                              archive_old_sessions)
+from pipelines.spatial import nearest_charger
+
+PUNE = (18.5204, 73.8567)          # (lat, lon)
+
+
+# ── pure function tests (no database) ────────────────────────────────────────
+
+def test_calc_cost_peak_vs_offpeak():
+    assert calc_cost("DC_CCS2", 10, datetime(2024, 5, 1, 19)) == 120.0   # 12.0 peak
+    assert calc_cost("DC_CCS2", 10, datetime(2024, 5, 1, 14)) == 70.0    # 7.0 off-peak
+
+
+def test_calc_cost_peak_boundaries():
+    # peak = 8-10h and 18-22h
+    assert calc_cost("Bharat_AC001", 10, datetime(2024, 5, 1, 7)) == 45.0    # off-peak
+    assert calc_cost("Bharat_AC001", 10, datetime(2024, 5, 1, 8)) == 75.0    # peak
+    assert calc_cost("Bharat_AC001", 10, datetime(2024, 5, 1, 22)) == 75.0   # peak
+    assert calc_cost("Bharat_AC001", 10, datetime(2024, 5, 1, 23)) == 45.0   # off-peak
+
+
+def test_calc_cost_rejects_bad_input():
+    with pytest.raises(ValueError):
+        calc_cost("Tesla_Supercharger", 5, datetime(2024, 1, 1, 12))
+    with pytest.raises(ValueError):
+        calc_cost("DC_CCS2", -1, datetime(2024, 1, 1, 12))
+
+
+def test_default_tariffs_match_generator():
+    from data_generator.generate_sessions import TARIFF_DATA
+    assert {n: {"peak_rate": p, "offpeak_rate": o} for n, _, p, o in TARIFF_DATA} == DEFAULT_TARIFFS
+
+
+# ── database fixtures ────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def db():
+    client = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"), serverSelectionTimeoutMS=2000)
+    try:
+        client.admin.command("ping")
+    except PyMongoError:
+        pytest.skip("MongoDB not reachable")
+    d = client[f"ev_test_{uuid.uuid4().hex[:8]}"]
+    with open(os.devnull, "w") as null:                       # create_schema prints; keep test output clean
+        old, sys.stdout = sys.stdout, null
+        try:
+            create_schema(d)
+        finally:
+            sys.stdout = old
+    now = datetime(2024, 1, 1)
+    d.tariffs.insert_many([{"name": n, "rate_per_kwh": 5.0, "valid_from": now, **t}
+                           for n, t in DEFAULT_TARIFFS.items()])
+    d.vehicles.insert_many([{"_id": ObjectId(), "make": "T", "model": "Car", "connector_type": "DC_CCS2", "battery_kwh": 40},
+                            {"_id": ObjectId(), "make": "O", "model": "Scooter", "connector_type": "Bharat_AC001", "battery_kwh": 3.9}])
+    d.users.insert_one({"name": "u", "city": "Pune", "user_type": "individual"})
+    yield d
+    client.drop_database(d.name)
+    client.close()
+
+
+def add_station(db, name, lon, lat, city="Pune", status="active", ctype="DC_CCS2"):
+    sid = db.stations.insert_one({"name": name, "city": city, "state": "MH", "status": status,
+                                  "valid_from": datetime(2022, 1, 1),
+                                  "location": {"type": "Point", "coordinates": [lon, lat]}}).inserted_id
+    cid = db.connectors.insert_one({"station_id": sid, "type": ctype, "power_kw": 50, "status": "available"}).inserted_id
+    return sid, cid
+
+
+def session(db, sid, cid, start, status="completed", kwh=10.0, city="Pune", ctype="DC_CCS2", fire_rule=True):
+    veh, usr = db.vehicles.find_one()["_id"], db.users.find_one()["_id"]
+    return insert_session(db, {
+        "station_id": sid, "connector_id": cid, "vehicle_id": veh, "user_id": usr, "start_time": start,
+        "end_time": start + timedelta(minutes=30), "energy_kwh": kwh, "duration_min": 30.0, "status": status,
+        "location": {"type": "Point", "coordinates": [73.85, 18.52]}, "station_city": city,
+        "connector_type": ctype}, fire_rule=fire_rule)
+
+
+# ── insert path + fault trigger ──────────────────────────────────────────────
+
+def test_insert_path_fills_cost_and_time_key(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    sess_id, _ = session(db, sid, cid, datetime(2024, 5, 1, 19, 15), kwh=10.0)
+    doc = db.charging_sessions.find_one({"_id": sess_id})
+    assert doc["cost_inr"] == 120.0 and doc["time_key"] == 2024050119 and doc["tariff_rate"] == 12.0
+
+
+def test_fault_rule_needs_three_failures_in_24h(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    t0 = datetime(2024, 5, 1, 10, 0)
+    assert session(db, sid, cid, t0, "failed")[1] is None
+    assert session(db, sid, cid, t0 + timedelta(hours=1), "interrupted")[1] is None
+    assert db.charger_faults.count_documents({}) == 0
+    _, fault = session(db, sid, cid, t0 + timedelta(hours=2), "failed")
+    assert fault is not None and db.charger_faults.count_documents({"resolved": False}) == 1
+
+
+def test_failures_older_than_24h_do_not_count(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    t0 = datetime(2024, 5, 1, 10, 0)
+    session(db, sid, cid, t0, "failed")
+    session(db, sid, cid, t0 + timedelta(hours=1), "failed")
+    assert session(db, sid, cid, t0 + timedelta(hours=26), "failed")[1] is None
+
+
+def test_fault_closes_and_opens_scd2_rows(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    db.station_status_history.insert_one({"station_id": sid, "status": "active",
+                                          "valid_from": datetime(2022, 1, 1), "valid_to": None})
+    t0 = datetime(2024, 5, 1, 10, 0)
+    for i in range(3):
+        session(db, sid, cid, t0 + timedelta(minutes=i * 10), "failed")
+    rows = list(db.station_status_history.find({"station_id": sid}).sort("valid_from", 1))
+    assert [r["status"] for r in rows] == ["active", "maintenance"]
+    assert rows[0]["valid_to"] == t0 + timedelta(minutes=20) == rows[1]["valid_from"]   # closed exactly when opened
+    assert rows[1]["valid_to"] is None                                                   # one current row
+    assert db.stations.find_one({"_id": sid})["status"] == "maintenance"
+
+
+def test_fault_rule_is_idempotent(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    t0 = datetime(2024, 5, 1, 10, 0)
+    for i in range(3):
+        session(db, sid, cid, t0 + timedelta(minutes=i), "failed")
+    assert apply_fault_rule(db, cid, at=t0 + timedelta(minutes=5)) is None      # open fault already exists
+    assert session(db, sid, cid, t0 + timedelta(minutes=9), "failed")[1] is None
+    assert db.charger_faults.count_documents({}) == 1
+    assert db.station_status_history.count_documents({"station_id": sid, "valid_to": None}) == 1
+
+
+def test_resolve_fault_reopens_active_row(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    t0 = datetime(2024, 5, 1, 10, 0)
+    for i in range(3):
+        _, fault = session(db, sid, cid, t0 + timedelta(minutes=i), "failed")
+    assert resolve_fault(db, fault, at=t0 + timedelta(hours=3)) is True
+    cur = db.station_status_history.find_one({"station_id": sid, "valid_to": None})
+    assert cur["status"] == "active" and db.stations.find_one({"_id": sid})["status"] == "active"
+    assert resolve_fault(db, fault) is False                                     # already resolved
+
+
+# ── nearest_charger ──────────────────────────────────────────────────────────
+
+def test_nearest_charger_active_only_and_connector_filter(db):
+    near, _ = add_station(db, "near", 73.8570, 18.5210)
+    add_station(db, "closest-but-down", 73.8567, 18.5205, status="maintenance")
+    add_station(db, "ac-only", 73.8580, 18.5220, ctype="AC_Type2")
+    add_station(db, "far", 74.50, 19.00)
+    res = nearest_charger(db, PUNE[0], PUNE[1], "DC_CCS2", radius_km=10, limit=5)
+    assert [r["name"] for r in res] == ["near"]                       # maintenance, wrong type, too far are excluded
+    anyt = nearest_charger(db, PUNE[0], PUNE[1], None, radius_km=10, limit=5)
+    assert [r["name"] for r in anyt] == ["near", "ac-only"]           # sorted by distance
+    assert anyt[0]["distance_km"] < anyt[1]["distance_km"]
+
+
+def test_nearest_charger_skips_station_after_fault(db):
+    sid, cid = add_station(db, "A", 73.8570, 18.5210)
+    t0 = datetime(2024, 5, 1, 10, 0)
+    for i in range(3):
+        session(db, sid, cid, t0 + timedelta(minutes=i), "failed")
+    assert nearest_charger(db, PUNE[0], PUNE[1], "DC_CCS2") == []
+
+
+# ── OLAP ─────────────────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def cube_db(db):
+    sid, cid = add_station(db, "A", 73.85, 18.52, city="Pune")
+    sid2, cid2 = add_station(db, "B", 77.59, 12.97, city="Bangalore", ctype="Bharat_AC001")
+    data = [  # (station, connector, start, kwh, city, ctype)
+        (sid, cid, datetime(2023, 12, 30, 9), 10, "Pune", "DC_CCS2"),      # Sat
+        (sid, cid, datetime(2024, 1, 3, 19), 100, "Pune", "DC_CCS2"),      # Wed
+        (sid, cid, datetime(2024, 1, 3, 20), 100, "Pune", "DC_CCS2"),
+        (sid2, cid2, datetime(2024, 2, 10, 8), 150, "Bangalore", "Bharat_AC001"),  # Sat
+    ]
+    for s, c, t, k, city, ct in data:
+        session(db, s, c, t, kwh=k, city=city, ctype=ct, fire_rule=False)
+    return db
+
+
+def test_roll_up_levels(cube_db):
+    assert {r["_id"].year: r["sessions"] for r in olap.roll_up(cube_db, "year")} == {2023: 1, 2024: 3}
+    assert len(olap.roll_up(cube_db, "month")) == 3
+    assert sum(r["sessions"] for r in olap.roll_up(cube_db, "hour")) == 4
+    with pytest.raises(ValueError):
+        olap.roll_up(cube_db, "decade")
+
+
+def test_drill_down_goes_one_level_finer(cube_db):
+    assert len(olap.drill_down(cube_db, 2024)) == 2                         # months in 2024
+    days = olap.drill_down(cube_db, 2024, 1)
+    assert [r["_id"].day for r in days] == [3] and days[0]["sessions"] == 2   # days in Jan
+    assert sorted(r["_id"].hour for r in olap.drill_down(cube_db, 2024, 1, 3)) == [19, 20]
+
+
+def test_slice_and_dice(cube_db):
+    assert sum(r["sessions"] for r in olap.slice_(cube_db, "Pune")) == 3
+    assert olap.slice_(cube_db, "Mumbai") == []
+    both = olap.dice(cube_db, ["Pune", "Bangalore"], ["DC_CCS2", "Bharat_AC001"])
+    assert sum(r["sessions"] for r in both) == 4
+    wk = olap.dice(cube_db, ["Pune", "Bangalore"], ["DC_CCS2", "Bharat_AC001"], weekend=True)
+    assert sum(r["sessions"] for r in wk) == 2
+    wd = olap.dice(cube_db, ["Pune"], ["DC_CCS2"], weekend=False)
+    assert sum(r["sessions"] for r in wd) == 2 and wd[0]["_id"] == {"city": "Pune", "connector_type": "DC_CCS2"}
+
+
+def test_pivot_has_city_columns(cube_db):
+    row = next(r for r in olap.pivot_hour_by_city(cube_db) if r["hour"] == 19)
+    assert row["Pune"] == 1 and "Bangalore" not in row
+
+
+def test_cube_has_all_grouping_sets_and_consistent_totals(cube_db):
+    rows = olap.cube(cube_db)
+    assert len({r["grouping"] for r in rows}) == 8                          # 2^3 grouping sets
+    grand = [r for r in rows if r["grouping"] == "grand_total"]
+    assert len(grand) == 1 and grand[0]["sessions"] == 4
+    for g in {r["grouping"] for r in rows}:                                 # every level sums to the grand total
+        assert sum(r["sessions"] for r in rows if r["grouping"] == g) == 4
+    by_city = {r["city"]: r["sessions"] for r in rows if r["grouping"] == "city"}
+    assert by_city == {"Pune": 3, "Bangalore": 1} and all(r["connector_type"] is None for r in rows if r["grouping"] == "city")
+
+
+def test_mom_growth_uses_previous_month(cube_db):
+    g = {(r["_id"]["y"], r["_id"]["m"]): r for r in olap.mom_growth(cube_db)}
+    assert g[(2023, 12)]["mom_pct"] is None                                 # first month has no previous
+    assert g[(2024, 1)]["energy_kwh"] == 200 and g[(2024, 1)]["mom_pct"] == 1900.0   # 10 -> 200 kWh
+    assert g[(2024, 2)]["mom_pct"] == -25.0                                 # 200 -> 150 kWh
+
+
+# ── archive ──────────────────────────────────────────────────────────────────
+
+def test_archive_moves_only_old_sessions(cube_db):
+    as_of = datetime(2024, 2, 15)
+    # cutoff = 2024-01-15: the Dec 30 and the two Jan 3 sessions are older, the Feb 10 one is not
+    assert archive_old_sessions(cube_db, months=1, as_of=as_of, dry_run=True) == 3
+    assert cube_db.charging_sessions.count_documents({}) == 4                           # dry run changes nothing
+    assert archive_old_sessions(cube_db, months=1, as_of=as_of) == 3
+    assert cube_db.charging_sessions.count_documents({}) == 1
+    assert cube_db.sessions_archive.count_documents({}) == 3
