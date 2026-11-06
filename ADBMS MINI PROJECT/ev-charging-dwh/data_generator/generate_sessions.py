@@ -251,6 +251,7 @@ def gen_sessions(n, stations, connectors, vehicles, users, tariffs):
             "user_id":        user["_id"],
             "tariff_id":      tariff["_id"],
             "start_time":     start_dt,
+            "time_key":       int(start_dt.strftime("%Y%m%d%H")),   # FK -> dim_time
             "end_time":       end_dt,
             "energy_kwh":     energy_kwh,
             "cost_inr":       cost_inr,
