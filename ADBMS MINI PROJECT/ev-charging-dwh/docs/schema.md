@@ -156,5 +156,16 @@ Mixed grains discriminated by `data_grain` and `source`:
 `annual_utility` (source `BESCOM_OpenCity`, real Bengaluru data).
 
 ### Materialized views (`$merge` targets)
-`mv_daily_station_utilization`, `mv_monthly_revenue` (year, month, city, connector_type),
-`mv_hourly_load_profile`. Refresh with `pipelines.views.refresh_all_views`.
+`mv_daily_station_utilization` (station x day), `mv_station_utilization` (station, all time),
+`mv_monthly_revenue` (year, month, city, connector_type), `mv_hourly_load_profile`
+(year, month, city, hour). Refresh with `pipelines.views.refresh_all_views`.
+`mv_station_utilization` exists because the daily view is nearly as large as the raw data (51,685
+vs 73,064 rows), so all-time rankings need a smaller roll-up.
+
+### charging_sessions_ts (partitioning equivalent)
+A MongoDB time-series collection (`timeField: start_time`, `metaField: meta`
+= `{station_id, city, connector_type}`, granularity hours). Chosen over monthly collections
+because the server already stores it as time-bucketed, compressed blocks and prunes buckets by
+time, so queries need no routing across monthly collections and there is one name to query.
+Measured effect: good for time-range queries, no help for full-history scans
+(`reports/perf_results.csv`, config C).

@@ -1,0 +1,13 @@
+query,config,planning_ms,exec_ms,stage,docs_examined,keys_examined,docs_returned,speedup_vs_A
+monthly_revenue_per_city,A,1.34,113.34,COLLSCAN,75000,0,288,1.0
+hourly_load_one_month,A,2.18,42.85,COLLSCAN,75000,0,24,1.0
+top10_stations_by_utilization,A,1.61,39.92,COLLSCAN,75000,0,10,1.0
+monthly_revenue_per_city,B,2.19,84.42,IXSCAN,0,73064,288,1.3
+hourly_load_one_month,B,1.69,3.78,IXSCAN,0,2488,24,11.3
+top10_stations_by_utilization,B,2.25,26.32,IXSCAN,0,73064,10,1.5
+monthly_revenue_per_city,C,2.04,183.79,COLLSCAN,16985,0,288,0.6
+hourly_load_one_month,C,5.01,33.71,CLUSTERED_IXSCAN,1015,0,24,1.3
+top10_stations_by_utilization,C,2.0,312.55,COLLSCAN,16985,0,10,0.1
+monthly_revenue_per_city,D,0.89,3.4,COLLSCAN,1440,0,288,33.3
+hourly_load_one_month,D,1.15,3.67,COLLSCAN,6899,0,24,11.7
+top10_stations_by_utilization,D,0.55,0.6,COLLSCAN,200,0,10,66.5

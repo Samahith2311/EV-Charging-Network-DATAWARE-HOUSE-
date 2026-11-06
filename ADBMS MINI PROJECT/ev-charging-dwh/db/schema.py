@@ -150,6 +150,17 @@ INDEXES = {
          {"partialFilterExpression": {"status": {"$in": ["failed", "interrupted"]}}}),
         ([("location", GEOSPHERE)], {}),
         ([("user_id", ASCENDING)], {}),
+        # single-field indexes on the other foreign keys
+        ([("connector_id", ASCENDING)], {}),
+        ([("vehicle_id", ASCENDING)], {}),
+        ([("tariff_id", ASCENDING)], {}),
+        # partial index on the non-completed minority (fault / in-flight lookups)
+        ([("start_time", ASCENDING)],
+         {"name": "start_time_noncompleted",
+          "partialFilterExpression": {"status": {"$in": ["failed", "interrupted", "in_progress"]}}}),
+        # low-cardinality bitmap-style filters (see docs/bitmap_note.md)
+        ([("status", ASCENDING), ("start_time", ASCENDING)], {}),
+        ([("station_city", ASCENDING), ("connector_type", ASCENDING)], {}),
     ],
     "charger_faults": [
         ([("connector_id", ASCENDING), ("detected_at", DESCENDING)], {}),
