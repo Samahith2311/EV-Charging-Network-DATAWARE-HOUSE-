@@ -197,7 +197,10 @@ def gen_sessions(n, stations, connectors, vehicles, users, tariffs):
         _CTX["bad_days"] = {c["_id"]: set(rng.choice(TOTAL_DAYS, BAD_DAYS_PER_CONN, replace=False).tolist())
                             for c in problem}
     problem_ids, bad_days = _CTX["problem"], _CTX["bad_days"]
-    weights = np.array([3.0 if c["_id"] in problem_ids else 1.0 for c in conn_list])
+    if "pop" not in _CTX:       # station popularity: lognormal -> a few hot and a few dead stations
+        _CTX["pop"] = {s["_id"]: float(rng.lognormal(0, 0.9)) for s in station_list}
+    weights = np.array([_CTX["pop"][c["station_id"]] * (3.0 if c["_id"] in problem_ids else 1.0)
+                        for c in conn_list])
     weights /= weights.sum()
     picks = rng.choice(len(conn_list), size=n, p=weights)
 

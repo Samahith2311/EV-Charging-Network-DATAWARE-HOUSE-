@@ -1,0 +1,11 @@
+connector_id,city,connector_type,station_id,sessions,failures,failure_rate_pct
+6aeddd9c99029b9d3ab06600,Ahmedabad,DC_CHAdeMO,6aeddd9c99029b9d3ab06370,193,138,71.5
+6aeddd9c99029b9d3ab065f9,Ahmedabad,DC_CCS2,6aeddd9c99029b9d3ab0636e,243,173,71.2
+6aeddd9c99029b9d3ab06519,Chennai,AC_Type2,6aeddd9c99029b9d3ab0632d,192,133,69.3
+6aeddd9c99029b9d3ab06610,Ahmedabad,AC_Type2,6aeddd9c99029b9d3ab06374,511,351,68.7
+6aeddd9c99029b9d3ab0646b,Mumbai,Bharat_AC001,6aeddd9c99029b9d3ab062f8,769,525,68.3
+6aeddd9c99029b9d3ab064d4,Delhi,DC_CCS2,6aeddd9c99029b9d3ab06317,145,99,68.3
+6aeddd9c99029b9d3ab063ef,Hyderabad,Bharat_AC001,6aeddd9c99029b9d3ab062d6,59,38,64.4
+6aeddd9c99029b9d3ab064ad,Delhi,DC_CCS2,6aeddd9c99029b9d3ab0630b,71,3,4.2
+6aeddd9c99029b9d3ab06625,Ahmedabad,DC_CCS2,6aeddd9c99029b9d3ab0637a,77,3,3.9
+6aeddd9c99029b9d3ab06476,Mumbai,Bharat_DC001,6aeddd9c99029b9d3ab062fa,56,2,3.6

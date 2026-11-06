@@ -1,0 +1,3 @@
+day_type,sessions,energy_kwh,revenue_inr,days,sessions_per_day,energy_per_day,revenue_per_day
+weekend,32056,735909.34,6767854.63,314,102.1,2343.7,21553.7
+weekday,41008,940906.2,8628367.93,781,52.5,1204.7,11047.8

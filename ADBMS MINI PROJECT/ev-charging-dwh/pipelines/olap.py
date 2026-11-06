@@ -182,3 +182,189 @@ def kpi_overview(db):
         if r[0].get(bucket):
             out.update(r[0][bucket][0])
     return out
+
+
+# ═══ Named OLAP operations ════════════════════════════════════════════════════
+from datetime import timedelta
+from itertools import combinations
+
+LEVELS = ("hour", "day", "month", "year")
+_MEASURES = {"sessions": {"$sum": 1}, "energy_kwh": {"$sum": "$energy_kwh"},
+             "revenue_inr": {"$sum": "$cost_inr"}}
+
+
+def _agg(db, pipeline):
+    return list(db["charging_sessions"].aggregate(pipeline))
+
+
+def roll_up(db, level="month", match=None):
+    """OLAP ROLL-UP: aggregate completed sessions up the time hierarchy
+    hour -> day -> month -> year (coarser `level` = higher roll-up). `match` adds a filter."""
+    if level not in LEVELS:
+        raise ValueError(f"level must be one of {LEVELS}")
+    return _agg(db, [
+        {"$match": {"status": "completed", **(match or {})}},
+        {"$group": {"_id": {"$dateTrunc": {"date": "$start_time", "unit": level}}, **_MEASURES}},
+        {"$sort": {"_id": 1}}])
+
+
+def drill_down(db, year, month=None, day=None):
+    """OLAP DRILL-DOWN: go one level finer than the one given.
+    year -> its months; (year, month) -> its days; (year, month, day) -> its hours."""
+    if month is None:
+        unit, lo, hi = "month", datetime(year, 1, 1), datetime(year + 1, 1, 1)
+    elif day is None:
+        lo = datetime(year, month, 1)
+        hi = datetime(year + (month == 12), month % 12 + 1, 1)
+        unit = "day"
+    else:
+        lo = datetime(year, month, day)
+        hi, unit = lo + timedelta(days=1), "hour"
+    return roll_up(db, unit, {"start_time": {"$gte": lo, "$lt": hi}})
+
+
+def slice_(db, city="Pune"):
+    """OLAP SLICE: fix ONE dimension (city = Pune) and keep the rest (monthly totals)."""
+    return roll_up(db, "month", {"station_city": city})
+
+
+def dice(db, cities, connector_types, weekend=None):
+    """OLAP DICE: restrict SEVERAL dimensions at once (cities x connector types x weekend flag;
+    weekend=True/False/None). Returns totals per (city, connector_type)."""
+    match = {"status": "completed", "station_city": {"$in": list(cities)},
+             "connector_type": {"$in": list(connector_types)}}
+    if weekend is not None:
+        wk = {"$in": [{"$dayOfWeek": "$start_time"}, [1, 7]]}
+        match["$expr"] = wk if weekend else {"$not": [wk]}
+    return _agg(db, [{"$match": match},
+        {"$group": {"_id": {"city": "$station_city", "connector_type": "$connector_type"}, **_MEASURES}},
+        {"$sort": {"_id.city": 1, "_id.connector_type": 1}}])
+
+
+def pivot_hour_by_city(db):
+    """OLAP PIVOT: rotate the city dimension into columns -> one row per hour-of-day,
+    one column per city holding the session count."""
+    return _agg(db, [
+        {"$match": {"status": "completed"}},
+        {"$group": {"_id": {"hour": {"$hour": "$start_time"}, "city": "$station_city"}, "n": {"$sum": 1}}},
+        {"$group": {"_id": "$_id.hour", "cells": {"$push": {"k": "$_id.city", "v": "$n"}}}},
+        {"$replaceRoot": {"newRoot": {"$mergeObjects": [{"hour": "$_id"}, {"$arrayToObject": "$cells"}]}}},
+        {"$sort": {"hour": 1}}])
+
+
+def cube(db, dims=("city", "connector_type", "vehicle_type")):
+    """CUBE / ROLLUP / GROUPING SETS equivalent: every combination of the dimensions
+    (2^n grouping sets, incl. the grand total). A rolled-up dimension is null = 'ALL'.
+    vehicle_type is derived: battery < 10 kWh = 2W, else 4W. One $facet branch per grouping set."""
+    field = {"city": "$station_city", "connector_type": "$connector_type", "vehicle_type": "$vtype"}
+    pre = [{"$match": {"status": "completed"}},
+           {"$lookup": {"from": "vehicles", "localField": "vehicle_id", "foreignField": "_id",
+                        "as": "v", "pipeline": [{"$project": {"battery_kwh": 1}}]}},
+           {"$addFields": {"vtype": {"$cond": [{"$lt": [{"$first": "$v.battery_kwh"}, 10]}, "2W", "4W"]}}}]
+    facets, names = {}, []
+    for r in range(len(dims) + 1):
+        for sub in combinations(dims, r):
+            name = f"g{len(names)}"
+            names.append(name)
+            gid = {d: field[d] for d in sub} or None
+            facets[name] = [
+                {"$group": {"_id": gid, **_MEASURES}},
+                {"$project": {"_id": 0, **{d: (f"$_id.{d}" if d in sub else {"$literal": None}) for d in dims},
+                              "grouping": {"$literal": "+".join(sub) or "grand_total"},
+                              "sessions": 1, "energy_kwh": 1, "revenue_inr": 1}}]
+    rows = _agg(db, pre + [{"$facet": facets},
+        {"$project": {"rows": {"$concatArrays": [f"${n}" for n in names]}}},
+        {"$unwind": "$rows"}, {"$replaceRoot": {"newRoot": "$rows"}}])
+    return sorted(rows, key=lambda x: (len(x["grouping"].split("+")) if x["grouping"] != "grand_total" else 0,
+                                       x["grouping"], -x["sessions"]))
+
+
+def mom_growth(db, by_city=False):
+    """Month-over-month energy growth (time-series analysis) using $setWindowFields + $shift:
+    mom_pct = (energy - previous month's energy) / previous * 100."""
+    gid = {"y": {"$year": "$start_time"}, "m": {"$month": "$start_time"}}
+    if by_city:
+        gid["city"] = "$station_city"
+    return _agg(db, [
+        {"$match": {"status": "completed"}},
+        {"$group": {"_id": gid, "energy_kwh": {"$sum": "$energy_kwh"}, "sessions": {"$sum": 1}}},
+        {"$setWindowFields": {
+            "partitionBy": "$_id.city" if by_city else None,
+            "sortBy": {"_id.y": 1, "_id.m": 1},
+            "output": {"prev_kwh": {"$shift": {"output": "$energy_kwh", "by": -1}}}}},
+        {"$addFields": {"mom_pct": {"$cond": [{"$in": ["$prev_kwh", [None, 0]]}, None,
+            {"$round": [{"$multiply": [{"$divide": [{"$subtract": ["$energy_kwh", "$prev_kwh"]},
+                                                      "$prev_kwh"]}, 100]}, 2]}]}}},
+        {"$sort": {"_id.city": 1, "_id.y": 1, "_id.m": 1}} if by_city else {"$sort": {"_id.y": 1, "_id.m": 1}}])
+
+
+# ═══ Business-question helpers ═══════════════════════════════════════════════
+
+def peak_hours_by_city(db, top=3):
+    """Q1: per city, the `top` hours of day with the highest energy drawn (peak grid load)."""
+    return _agg(db, [
+        {"$match": {"status": "completed"}},
+        {"$group": {"_id": {"city": "$station_city", "hour": {"$hour": "$start_time"}},
+                    "energy_kwh": {"$sum": "$energy_kwh"}, "sessions": {"$sum": 1}}},
+        {"$sort": {"energy_kwh": -1}},
+        {"$group": {"_id": "$_id.city", "hours": {"$push": {"hour": "$_id.hour", "energy_kwh": {"$round": ["$energy_kwh", 1]}, "sessions": "$sessions"}}}},
+        {"$project": {"city": "$_id", "_id": 0, "peak": {"$slice": ["$hours", top]}}},
+        {"$sort": {"city": 1}}])
+
+
+def station_utilization_pct(db, under=15, over=80):
+    """Q2: utilization per synthetic station = sessions / sessions of the busiest station in the
+    same city x 100 (relative index). Also returns absolute connector-time utilization.
+    under_used < `under`, over_used >= `over`, else normal."""
+    first = db["charging_sessions"].find_one({}, {"start_time": 1}, sort=[("start_time", 1)])
+    last = db["charging_sessions"].find_one({}, {"start_time": 1}, sort=[("start_time", -1)])
+    span_min = max((last["start_time"] - first["start_time"]).total_seconds() / 60, 1)
+    return _agg(db, [
+        {"$match": {"status": "completed"}},
+        {"$group": {"_id": "$station_id", "city": {"$first": "$station_city"},
+                    "sessions": {"$sum": 1}, "busy_min": {"$sum": "$duration_min"}}},
+        {"$setWindowFields": {"partitionBy": "$city", "output": {"max_sessions": {"$max": "$sessions"}}}},
+        {"$lookup": {"from": "connectors", "localField": "_id", "foreignField": "station_id",
+                     "as": "c", "pipeline": [{"$count": "n"}]}},
+        {"$addFields": {
+            "utilization_pct": {"$round": [{"$multiply": [{"$divide": ["$sessions", "$max_sessions"]}, 100]}, 1]},
+            "connector_time_util_pct": {"$round": [{"$multiply": [100, {"$divide": [
+                "$busy_min", {"$multiply": [{"$max": [{"$first": "$c.n"}, 1]}, span_min]}]}]}, 2]}}},
+        {"$addFields": {"class": {"$switch": {"branches": [
+            {"case": {"$lt": ["$utilization_pct", under]}, "then": "under_used"},
+            {"case": {"$gte": ["$utilization_pct", over]}, "then": "over_used"}], "default": "normal"}}}},
+        {"$project": {"c": 0, "max_sessions": 0}},
+        {"$sort": {"utilization_pct": -1}}])
+
+
+def connector_revenue_per_kwh(db):
+    """Q3: revenue per kWh by connector type."""
+    return _agg(db, [
+        {"$match": {"status": "completed"}},
+        {"$group": {"_id": "$connector_type", **_MEASURES}},
+        {"$addFields": {"revenue_per_kwh": {"$round": [{"$divide": ["$revenue_inr", "$energy_kwh"]}, 2]}}},
+        {"$sort": {"revenue_per_kwh": -1}}])
+
+
+def weekend_vs_weekday(db):
+    """Q4: sessions/energy/revenue per DAY for weekends vs weekdays (normalised by day count)."""
+    return _agg(db, [
+        {"$match": {"status": "completed"}},
+        {"$group": {"_id": {"$cond": [{"$in": [{"$dayOfWeek": "$start_time"}, [1, 7]]}, "weekend", "weekday"]},
+                    **_MEASURES, "days": {"$addToSet": {"$dateTrunc": {"date": "$start_time", "unit": "day"}}}}},
+        {"$addFields": {"days": {"$size": "$days"}}},
+        {"$addFields": {"sessions_per_day": {"$round": [{"$divide": ["$sessions", "$days"]}, 1]},
+                        "energy_per_day": {"$round": [{"$divide": ["$energy_kwh", "$days"]}, 1]},
+                        "revenue_per_day": {"$round": [{"$divide": ["$revenue_inr", "$days"]}, 1]}}}])
+
+
+def failure_rate_by_connector(db, min_sessions=30, limit=10):
+    """Q5: connectors with the highest share of failed/interrupted sessions."""
+    return _agg(db, [
+        {"$group": {"_id": "$connector_id", "city": {"$first": "$station_city"},
+                    "connector_type": {"$first": "$connector_type"}, "station_id": {"$first": "$station_id"},
+                    "sessions": {"$sum": 1},
+                    "failures": {"$sum": {"$cond": [{"$in": ["$status", ["failed", "interrupted"]]}, 1, 0]}}}},
+        {"$match": {"sessions": {"$gte": min_sessions}}},
+        {"$addFields": {"failure_rate_pct": {"$round": [{"$multiply": [{"$divide": ["$failures", "$sessions"]}, 100]}, 1]}}},
+        {"$sort": {"failure_rate_pct": -1}}, {"$limit": limit}])
