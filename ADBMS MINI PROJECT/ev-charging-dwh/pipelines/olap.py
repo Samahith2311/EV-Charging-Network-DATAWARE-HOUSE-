@@ -396,3 +396,50 @@ def downtime_vs_sessions(db):
         {"$group": {"_id": "$_id", "sessions": {"$sum": "$sessions"}, "failures": {"$sum": "$failures"},
                     "faults": {"$sum": "$faults"}, "downtime_hours": {"$sum": "$downtime_hours"}}},
         {"$sort": {"_id.city": 1, "_id.y": 1, "_id.m": 1}}])
+
+
+# ═══ Capacity planning ═══════════════════════════════════════════════════════
+
+RELIABILITY_FORMULA = "reliability = max(0, 100 - failure_rate_pct - 2 x repeated_faults)"
+
+
+def reliability_score(failure_rate_pct, faults):
+    """100 minus the failure rate (percentage points) minus 2 points per repeated fault, floored at 0."""
+    return round(max(0.0, 100.0 - failure_rate_pct - 2.0 * faults), 1)
+
+
+def recommendation(util_class, reliability):
+    """Rule used on the Capacity Planning page."""
+    if reliability < 50:
+        return "Repair / replace chargers first"
+    if util_class == "over_used":
+        return "Add chargers" if reliability >= 80 else "Fix reliability, then add chargers"
+    if util_class == "under_used":
+        return "Under-used: promote or relocate"
+    return "OK"
+
+
+def capacity_planning(db, under=15, over=80):
+    """
+    One row per station that has completed sessions: utilization (reuses station_utilization_pct),
+    failure rate over ALL its sessions, repeated faults, reliability score and a recommendation.
+    Utilization = sessions / sessions of the busiest station in the same city x 100 (relative index).
+    """
+    util = {u["_id"]: u for u in station_utilization_pct(db, under, over)}
+    fail = {r["_id"]: r for r in _agg(db, [{"$group": {"_id": "$station_id", "all_sessions": {"$sum": 1},
+            "failures": {"$sum": {"$cond": [{"$in": ["$status", ["failed", "interrupted"]]}, 1, 0]}}}}])}
+    faults = {r["_id"]: r["n"] for r in db["charger_faults"].aggregate(
+        [{"$group": {"_id": "$station_id", "n": {"$sum": 1}}}])}
+    names = {s["_id"]: s for s in db["stations"].find({"_id": {"$in": list(util)}}, {"name": 1, "station_type": 1})}
+    rows = []
+    for sid, u in util.items():
+        f = fail.get(sid, {"all_sessions": u["sessions"], "failures": 0})
+        rate = round(100.0 * f["failures"] / f["all_sessions"], 2) if f["all_sessions"] else 0.0
+        n_faults = faults.get(sid, 0)
+        rel = reliability_score(rate, n_faults)
+        rows.append({"station_id": sid, "station": names.get(sid, {}).get("name"), "city": u["city"],
+                     "station_type": names.get(sid, {}).get("station_type"), "sessions": u["sessions"],
+                     "utilization_pct": u["utilization_pct"], "class": u["class"], "failure_rate_pct": rate,
+                     "repeated_faults": n_faults, "reliability_score": rel,
+                     "recommendation": recommendation(u["class"], rel)})
+    return sorted(rows, key=lambda r: -r["utilization_pct"])

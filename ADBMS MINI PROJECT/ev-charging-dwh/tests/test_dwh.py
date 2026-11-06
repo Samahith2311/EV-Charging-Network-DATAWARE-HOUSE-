@@ -385,3 +385,36 @@ def test_live_repair_and_cleanup_restore_state(db):
     assert live_sim.cleanup(db) > 0
     assert db.charging_sessions.count_documents({}) == 0 and db.charger_faults.count_documents({}) == 0
     assert db.stations.count_documents({"status": "maintenance"}) == 0
+
+
+# ── capacity planning ───────────────────────────────────────────────────────
+
+def test_reliability_score_formula_and_floor():
+    assert olap.reliability_score(0, 0) == 100.0
+    assert olap.reliability_score(10, 3) == 84.0            # 100 - 10 - 2*3
+    assert olap.reliability_score(70, 30) == 0.0            # floored at 0
+
+
+def test_recommendation_rules():
+    assert olap.recommendation("over_used", 95) == "Add chargers"
+    assert olap.recommendation("over_used", 60) == "Fix reliability, then add chargers"
+    assert olap.recommendation("normal", 30) == "Repair / replace chargers first"
+    assert olap.recommendation("under_used", 90).startswith("Under-used")
+
+
+def test_capacity_planning_ranks_and_classifies(db):
+    busy, c1 = add_station(db, "busy", 73.85, 18.52)
+    quiet, c2 = add_station(db, "quiet", 73.86, 18.53)
+    for i in range(10):
+        session(db, busy, c1, datetime(2024, 3, 1, 9, i), fire_rule=False)
+    session(db, quiet, c2, datetime(2024, 3, 1, 9, 0), fire_rule=False)
+    for i in range(3):                                                  # quiet station also fails (3 in 24h -> 1 fault)
+        session(db, quiet, c2, datetime(2024, 3, 5, 9, i), "failed")
+    rows = olap.capacity_planning(db)
+    assert [r["station"] for r in rows] == ["busy", "quiet"]            # ranked by utilization
+    by = {r["station"]: r for r in rows}
+    assert by["busy"]["class"] == "over_used" and by["busy"]["recommendation"] == "Add chargers"
+    assert by["quiet"]["class"] == "under_used" and by["quiet"]["repeated_faults"] == 1
+    assert by["quiet"]["failure_rate_pct"] == 75.0                      # 3 failures of 4 sessions
+    assert by["quiet"]["reliability_score"] == 23.0                     # 100 - 75 - 2
+    assert by["quiet"]["recommendation"] == "Repair / replace chargers first"

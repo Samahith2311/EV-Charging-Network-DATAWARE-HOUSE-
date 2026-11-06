@@ -150,6 +150,7 @@ PAGES = [
     "Performance",
     "Real Consumption",
     "Live Monitor",
+    "Capacity Planning",
 ]
 
 with st.sidebar:
@@ -740,4 +741,56 @@ elif page == PAGES[8]:
         st.caption(f"Refreshed {live_sim.utcnow():%H:%M:%S} UTC")
 
     live_panel()
+    _footer()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PAGE 10 — Capacity Planning
+# ═════════════════════════════════════════════════════════════════════════════
+
+elif page == PAGES[9]:
+    st.title("Capacity Planning")
+    st.caption("Where to add chargers: over-used, reliable stations are candidates. Synthetic data.")
+    with st.expander("Formulas used"):
+        st.markdown(
+            "- **Utilization %** = station completed sessions / completed sessions of the busiest station in the "
+            "same city x 100 (relative index). Under-used < 15, over-used >= 80.\n"
+            f"- **Reliability** = `{olap.RELIABILITY_FORMULA}`; failure rate counts failed + interrupted over all "
+            "the station's sessions; a repeated fault = 3+ failures on a connector within 24 h.\n"
+            "- **Recommendation**: reliability < 50 -> repair first; over-used and reliability >= 80 -> add "
+            "chargers; over-used and reliability < 80 -> fix reliability, then add; under-used -> promote or relocate.")
+    cap = df(olap.capacity_planning(db))
+    if cap.empty:
+        st.warning("No station data. Run the data generator first.")
+    else:
+        cap["station_id"] = cap["station_id"].astype(str)
+        st.subheader("Per city")
+        city = (cap.groupby("city").agg(stations=("station_id", "count"), sessions=("sessions", "sum"),
+                avg_utilization_pct=("utilization_pct", "mean"), over_used=("class", lambda s: int((s == "over_used").sum())),
+                under_used=("class", lambda s: int((s == "under_used").sum())),
+                avg_reliability=("reliability_score", "mean"), repeated_faults=("repeated_faults", "sum"))
+                .round(1).reset_index())
+        st.dataframe(city, use_container_width=True)
+        figc = px.bar(city, x="city", y=["over_used", "under_used"], barmode="group",
+                      title="Over-used vs under-used stations per city")
+        figc.update_layout(**_chart_layout())
+        st.plotly_chart(figc, use_container_width=True)
+
+        sel = st.multiselect("Filter by city", sorted(cap["city"].unique()))
+        view = cap[cap["city"].isin(sel)] if sel else cap
+        show = ["station", "city", "station_type", "sessions", "utilization_pct", "failure_rate_pct",
+                "repeated_faults", "reliability_score", "recommendation"]
+        a, b = st.columns(2)
+        with a:
+            st.subheader("Candidates for more chargers")
+            st.dataframe(view[view["recommendation"].isin(["Add chargers", "Fix reliability, then add chargers"])]
+                         .head(15)[show], use_container_width=True)
+        with b:
+            st.subheader("Most under-used")
+            st.dataframe(view[view["class"] == "under_used"].sort_values("utilization_pct").head(15)[show],
+                         use_container_width=True)
+        st.subheader("All stations")
+        st.dataframe(view[show], use_container_width=True)
+        st.download_button("Download CSV", view.drop(columns=["station_id"]).to_csv(index=False),
+                           file_name="capacity_planning.csv", mime="text/csv")
     _footer()
