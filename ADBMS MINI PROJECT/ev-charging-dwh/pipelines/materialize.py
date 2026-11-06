@@ -32,8 +32,7 @@ def _merge_monthly_city(db):
             "data_grain":  "monthly_city",
         }},
         {"$merge": {
-            "into": "analytics_summary",
-            "on":   ["period", "city", "source", "data_grain"],
+            "into": "analytics_summary",  # on defaults to _id (unique, = group key)
             "whenMatched":    "replace",
             "whenNotMatched": "insert",
         }},
@@ -58,8 +57,7 @@ def _merge_connector_type(db):
             "data_grain":  "connector_type_rollup",
         }},
         {"$merge": {
-            "into": "analytics_summary",
-            "on":   ["period", "city", "connector_type", "source", "data_grain"],
+            "into": "analytics_summary",  # on defaults to _id (unique, = group key)
             "whenMatched":    "replace",
             "whenNotMatched": "insert",
         }},
@@ -90,8 +88,7 @@ def _merge_station_monthly(db):
             "data_grain":  "monthly_station",
         }},
         {"$merge": {
-            "into": "analytics_summary",
-            "on":   ["period", "station_id", "source", "data_grain"],
+            "into": "analytics_summary",  # on defaults to _id (unique, = group key)
             "whenMatched":    "replace",
             "whenNotMatched": "insert",
         }},
@@ -109,3 +106,12 @@ def refresh_all(db):
     total = db["analytics_summary"].count_documents({})
     print(f"analytics_summary total: {total} documents")
     return total
+
+
+if __name__ == "__main__":
+    import os
+    from pymongo import MongoClient
+    from dotenv import load_dotenv
+    load_dotenv()
+    client = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"))
+    refresh_all(client[os.getenv("DB_NAME", "ev_charging_dw")])

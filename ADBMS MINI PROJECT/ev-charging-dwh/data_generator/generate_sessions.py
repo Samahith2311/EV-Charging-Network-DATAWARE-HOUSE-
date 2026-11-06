@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 from faker import Faker
 from pymongo import MongoClient
+from pymongo.errors import BulkWriteError
 from bson import ObjectId
 from dotenv import load_dotenv
 
@@ -80,13 +81,25 @@ def peak_rate(tariff, start_dt):
         return tariff["peak_rate"]
     return tariff["offpeak_rate"]
 
-def rand_datetime():
-    day_offset   = int(rng.integers(0, TOTAL_DAYS))
-    hour_weights = np.ones(24)
-    hour_weights[7:11]  *= 2.5
-    hour_weights[18:23] *= 3.0
-    hour_weights /= hour_weights.sum()
-    hour   = int(rng.choice(24, p=hour_weights))
+N_PROBLEM_CONNECTORS = 7      # clustered failures -> real fault-detection targets
+P_FAIL_PROBLEM       = 0.70   # failure prob. on a problem connector
+P_FAIL_BASE          = 0.004  # background failure prob. elsewhere
+BAD_DAYS_PER_CONN    = 25     # days when a problem connector fails in bursts
+MONTHLY_GROWTH       = 0.02   # ~2% month-over-month volume growth
+STATION_TYPES        = ["mall", "highway", "office", "residential"]
+WEEKEND_BOOST_TYPES  = {"mall", "highway"}
+
+HOUR_W = np.ones(24)
+HOUR_W[8:11]  *= 2.5   # 8-10h
+HOUR_W[18:23] *= 3.0   # 18-22h
+HOUR_W /= HOUR_W.sum()
+DAY_W = np.array([(1 + MONTHLY_GROWTH) ** (d / 30) for d in range(TOTAL_DAYS)])
+DAY_W /= DAY_W.sum()
+
+def rand_datetime(day_offset=None):
+    if day_offset is None:
+        day_offset = int(rng.choice(TOTAL_DAYS, p=DAY_W))
+    hour   = int(rng.choice(24, p=HOUR_W))
     minute = int(rng.integers(0, 60))
     return START_DATE + timedelta(days=day_offset, hours=hour, minutes=minute)
 
@@ -106,6 +119,7 @@ def gen_stations(n_per_city=25):
                 "valid_from": START_DATE,
                 "valid_to":   None,
                 "source":     "synthetic",
+                "station_type": random.choice(STATION_TYPES),
                 "address":    fake.address().replace("\n", ", "),
             })
     return docs
@@ -168,24 +182,51 @@ def gen_tariffs():
 
 # ── Session generator ─────────────────────────────────────────────────────────
 
+_CTX = {}
+
 def gen_sessions(n, stations, connectors, vehicles, users, tariffs):
     conn_by_station = {}
     for c in connectors:
         conn_by_station.setdefault(c["station_id"], []).append(c)
 
-    station_list = [s for s in stations if s["_id"] in conn_by_station]
-    STATUSES     = ["completed", "failed", "interrupted", "in_progress"]
-    STATUS_W     = [0.85, 0.07, 0.06, 0.02]
+    # synthetic stations only: 25k real BEE stations would dilute sessions to ~3 each
+    station_list = [s for s in stations
+                    if s["_id"] in conn_by_station and s.get("source") == "synthetic"]
+    st_by_id = {s["_id"]: s for s in station_list}
+    conn_list = [c for s in station_list for c in conn_by_station[s["_id"]]]
+
+    if "problem" not in _CTX:   # pick once so all batches share the same problem connectors
+        problem = random.sample(conn_list, N_PROBLEM_CONNECTORS)
+        _CTX["problem"] = {c["_id"] for c in problem}
+        _CTX["bad_days"] = {c["_id"]: set(rng.choice(TOTAL_DAYS, BAD_DAYS_PER_CONN, replace=False).tolist())
+                            for c in problem}
+    problem_ids, bad_days = _CTX["problem"], _CTX["bad_days"]
+    weights = np.array([3.0 if c["_id"] in problem_ids else 1.0 for c in conn_list])
+    weights /= weights.sum()
+    picks = rng.choice(len(conn_list), size=n, p=weights)
 
     docs = []
-    for _ in range(n):
-        station  = random.choice(station_list)
-        conn     = random.choice(conn_by_station[station["_id"]])
+    for i in picks:
+        conn     = conn_list[i]
+        station  = st_by_id[conn["station_id"]]
         vehicle  = random.choice(vehicles)
         user     = random.choice(users)
         tariff   = random.choice(tariffs)
-        start_dt = rand_datetime()
-        status   = rng.choice(STATUSES, p=STATUS_W)
+
+        is_problem = conn["_id"] in problem_ids
+        failing = rng.random() < (P_FAIL_PROBLEM if is_problem else P_FAIL_BASE)
+        if is_problem and failing:
+            start_dt = rand_datetime(random.choice(tuple(bad_days[conn["_id"]])))
+        else:
+            start_dt = rand_datetime()
+            if (station.get("station_type") in WEEKEND_BOOST_TYPES
+                    and start_dt.weekday() < 5 and rng.random() < 0.35):
+                while start_dt.weekday() < 5:   # move to a weekend day
+                    start_dt = rand_datetime()
+        if failing:
+            status = "failed" if rng.random() < 0.5 else "interrupted"
+        else:
+            status = "in_progress" if rng.random() < 0.003 else "completed"
         rate     = peak_rate(tariff, start_dt)
 
         if status == "completed":
@@ -253,6 +294,22 @@ def detect_faults(db):
             inserted += 1
     return inserted
 
+REJECT_LOG = "reports/load_rejects.log"
+
+def insert_logged(coll, docs, label):
+    """insert_many that never aborts: rejected docs are logged, count of inserted returned."""
+    try:
+        return len(coll.insert_many(docs, ordered=False).inserted_ids)
+    except BulkWriteError as e:
+        errs = e.details["writeErrors"]
+        os.makedirs(os.path.dirname(REJECT_LOG), exist_ok=True)
+        with open(REJECT_LOG, "a", encoding="utf-8") as f:
+            for w in errs:
+                f.write(f"{datetime.now(timezone.utc).isoformat()} {label} "
+                        f"code={w['code']} {w['errmsg'][:200]}\n")
+        print(f"  {label}: {len(errs)} rejected, logged to {REJECT_LOG}")
+        return len(docs) - len(errs)
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -260,10 +317,28 @@ def main():
     ap.add_argument("--sessions", type=int, default=75_000)
     ap.add_argument("--clear", action="store_true",
                     help="Drop collections and recreate schema before inserting")
+    ap.add_argument("--regen-sessions", action="store_true",
+                    help="Delete only charging_sessions + charger_faults, keep dimensions (incl. real BEE stations)")
     args = ap.parse_args()
+    random.seed(42)
 
     client = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"))
     db     = client[os.getenv("DB_NAME", "ev_charging_dw")]
+
+    if args.regen_sessions:
+        db["charging_sessions"].delete_many({})
+        db["charger_faults"].delete_many({})
+        print("charging_sessions + charger_faults cleared.")
+        for s in db["stations"].find({"source": "synthetic", "station_type": {"$exists": False}}, {"_id": 1}):
+            db["stations"].update_one({"_id": s["_id"]}, {"$set": {"station_type": random.choice(STATION_TYPES)}})
+        if not db["stations"].count_documents({"source": "synthetic"}):
+            syn = gen_stations(25)
+            insert_logged(db["stations"], syn, "stations")
+            insert_logged(db["connectors"], gen_connectors(syn), "connectors")
+            print(f"synthetic stations added: {len(syn)}")
+        short = 500 - db["vehicles"].count_documents({})
+        if short > 0:
+            insert_logged(db["vehicles"], gen_vehicles(short), "vehicles")
 
     if args.clear:
         for c in ["stations","connectors","vehicles","users","tariffs",
@@ -289,8 +364,8 @@ def main():
         if coll.count_documents({}) > 0:
             print(f"  {name}: exists, skipping")
             continue
-        coll.insert_many(docs, ordered=False)
-        print(f"  {name}: {len(docs)} docs")
+        n_ok = insert_logged(coll, docs, name)
+        print(f"  {name}: {n_ok}/{len(docs)} docs")
 
     # reload dims from DB
     stations   = list(db["stations"].find())
@@ -311,10 +386,14 @@ def main():
         while total < args.sessions:
             sz    = min(BATCH, args.sessions - total)
             batch = gen_sessions(sz, stations, connectors, vehicles, users, tariffs)
-            db["charging_sessions"].insert_many(batch, ordered=False)
+            insert_logged(db["charging_sessions"], batch, "charging_sessions")
             total += sz
             print(f"  {total:,}/{args.sessions:,}", end="\r", flush=True)
-        print(f"\ncharging_sessions: {total:,} total")
+        stored = db["charging_sessions"].count_documents({})
+        print(f"\ncharging_sessions: target {args.sessions:,}, stored {stored:,}, "
+              f"rejected {args.sessions - stored:,} (see {REJECT_LOG})")
+        print("  status mix:", {d["_id"]: d["n"] for d in db["charging_sessions"].aggregate(
+            [{"$group": {"_id": "$status", "n": {"$sum": 1}}}])})
 
     print("Running fault detection...")
     n = detect_faults(db)
