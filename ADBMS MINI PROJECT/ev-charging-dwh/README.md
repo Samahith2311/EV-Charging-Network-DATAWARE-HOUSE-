@@ -5,7 +5,7 @@ It covers star/galaxy modelling, OLAP (roll-up, drill-down, slice, dice, pivot, 
 analysis, an active database layer (triggers, functions, procedures), temporal (SCD Type 2) and spatial
 data, indexing, materialized views, partitioning and measured query optimisation.
 
-Real data: 25,000+ charging stations (BEE India), Hyderabad EV-charging consumption (TSSPDCL) and
+Real data: 29,000+ charging stations (BEE India, 29 states and union territories), Hyderabad EV-charging consumption (TSSPDCL) and
 Bengaluru annual consumption (BESCOM). Charging sessions are synthetic (75,000 over 2022-2024) because
 no public session-level data exists.
 
@@ -73,7 +73,10 @@ From the final run (`report/results/`; timings are noisy single-machine numbers)
 - Materialized views were 12x to 84x faster than the unindexed baseline in the last run (27x, 12.7x, 84.1x).
   Indexes helped the one-month range query most (11.7x); the time-series collection helped only time-range
   queries (a 1-day range examines 3.2% of buckets) and was slower on full-history scans.
-- 24 automated tests pass (`python -m pytest tests -q`).
+- 41 automated tests pass (`python -m pytest tests -q`). The Change Stream trigger was run live on a local
+  single-node replica set.
+- Extras: Live Monitor (simulator), Capacity Planning, Forecast + pricing suggestion, resumable BEE ingestion,
+  Atlas export/import: see `docs/deploy.md`.
 
 ## Setup (Windows)
 
@@ -105,6 +108,9 @@ streamlit run app/dashboard.py                            # dashboard
 Rebuild only the sessions (keeps the real stations): `python -m data_generator.generate_sessions --regen-sessions`.
 Rejected rows are logged to `report/results/load_rejects.log`.
 
+Live traffic for the Live Monitor page: `python scripts/simulate_live.py --rate 0.5 --duration 120` (then `--cleanup`).
+Deployment (Atlas + Streamlit Cloud): [docs/deploy.md](docs/deploy.md).
+
 Viva demo of the trigger: `python scripts/demo_trigger.py` (then `--cleanup`).
 For the real Change Stream, convert MongoDB to a single-node replica set:
 [docs/replica_set.md](docs/replica_set.md). Without it the same rule runs as an app-level fallback.
@@ -114,7 +120,7 @@ Tests (use a throwaway database, safe to run anytime): `python -m pytest tests -
 ## Folder structure
 
 ```
-app/dashboard.py        Streamlit dashboard (8 pages)
+app/dashboard.py        Streamlit dashboard (11 pages)
 data_generator/         synthetic dimensions + sessions (realism rules, reject logging)
 db/schema.py            validators and indexes
 ingestion/              BEE stations, TSSPDCL and BESCOM consumption
@@ -125,9 +131,11 @@ pipelines/
   spatial.py            nearest_charger ($geoNear, ACTIVE stations only)
   warehouse.py          dim_time, time_key, fact_station_downtime
   views.py              materialized views, time-series collection
+  forecast.py           seasonal-naive forecast, backtest, pricing suggestion
   materialize.py        analytics_summary ($merge)
 services/session_service.py   insert_session, resolve_fault, update_station_status, archive, refresh views
-scripts/                demo_trigger.py, business_questions.py, run_experiment.py
+services/live_sim.py          live simulation helpers and live statistics
+scripts/                demo_trigger.py, business_questions.py, run_experiment.py, simulate_live.py, export_db.py
 tests/                  pytest suite
 docs/                   schema, replica set, bitmap note, viva Q&A
 report/                 report chapters

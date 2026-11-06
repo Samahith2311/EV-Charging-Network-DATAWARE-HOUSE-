@@ -20,7 +20,7 @@ is tuned with measured query optimisation.
 5. Improve query performance and prove it with before/after `explain` output.
 
 ## 1.4 Scope and data
-Real data: BEE India station registry (25,000+ stations), TSSPDCL Hyderabad EV-charging consumption, BESCOM
+Real data: BEE India station registry (29,000+ stations), TSSPDCL Hyderabad EV-charging consumption, BESCOM
 Bengaluru annual consumption. Synthetic data: 200 stations and 75,000 charging sessions (2022-2024), generated
 with documented realism rules (see chapter 5) because public session-level data does not exist.
 

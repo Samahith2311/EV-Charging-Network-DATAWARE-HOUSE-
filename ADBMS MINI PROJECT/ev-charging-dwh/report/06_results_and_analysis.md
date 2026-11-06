@@ -49,10 +49,11 @@ Observations:
   an on-demand view (V) re-runs the pipeline and was slower than the raw query.
 
 ## 6.4 Active database demo
-`scripts/demo_trigger.py` on the standalone fallback: three failing sessions on one connector raised one
-fault, closed the station's `active` history row, opened a `maintenance` row, and set the station to
-`maintenance`; `--cleanup` restored the original state. The Change Stream path needs a replica set
-(`docs/replica_set.md`) and has not been run in this environment.
+`scripts/demo_trigger.py` ran in both modes. On the standalone fallback, and later on the single-node replica
+set `rs0` with the real Change Stream (output line: `Change Stream: fault ... raised`), three failing sessions
+on one connector raised one fault, closed the station's `active` history row, opened a `maintenance` row, and
+set the station to `maintenance`; `--cleanup` restored the original state. In Change Stream mode the three
+inserts were raw, so the fault was raised by the monitor, not by the application.
 
 ## 6.5 Limitations
 Sessions are synthetic. The generator ignores downtime (sessions continue during a simulated repair).

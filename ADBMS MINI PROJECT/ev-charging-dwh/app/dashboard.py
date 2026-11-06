@@ -127,16 +127,27 @@ html, body, [data-testid="stAppViewContainer"] {
 
 # ── DB connection ─────────────────────────────────────────────────────────────
 
+def _setting(name, default=None):
+    """st.secrets (Streamlit Cloud / .streamlit/secrets.toml) first, then the environment / .env."""
+    try:
+        if name in st.secrets:
+            return st.secrets[name]
+    except Exception:       # no secrets file configured
+        pass
+    return os.getenv(name, default)
+
+
 @st.cache_resource
 def get_db():
-    client = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"))
-    return client[os.getenv("DB_NAME", "ev_charging_dw")]
+    client = MongoClient(_setting("MONGO_URI", "mongodb://localhost:27017"), serverSelectionTimeoutMS=8000)
+    return client[_setting("DB_NAME", "ev_charging_dw")]
 
 try:
     db = get_db()
     db.command("ping")
 except Exception as e:
-    st.error(f"Database connection failed: {e}")
+    # type only: the message can contain host names; never print the connection string
+    st.error(f"Database connection failed ({type(e).__name__}). Check MONGO_URI in st.secrets or .env.")
     st.stop()
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -217,7 +228,7 @@ if page == PAGES[0]:
     rc1, rc2, rc3, rc4 = st.columns(4)
     rc1.metric("BEE Stations (real)",        f"{db['stations'].count_documents({'source':'BEE_2024'}):,}")
     rc2.metric("Hyderabad Monthly Records",  f"{db['analytics_summary'].count_documents({'source':'TSSPDCL_OpenCity'}):,}")
-    rc3.metric("BESCOM Annual Records",      f"{db['analytics_summary'].count_documents({'source':'BESCOM_OpenCity'}):,}")
+    rc3.metric("BESCOM Annual Records",      f"{db['analytics_summary'].count_documents({'source': {'$regex': '^BESCOM'}}):,}")
     rc4.metric("Synthetic Stations",         f"{db['stations'].count_documents({'source':'synthetic'}):,}")
 
     st.divider()
@@ -691,7 +702,7 @@ elif page == PAGES[7]:
 
     st.divider()
     st.subheader("Bengaluru (BESCOM): annual EV-charging consumption")
-    bes = df(list(src.find({"source": "BESCOM_OpenCity"}, {"_id": 0}).sort("fiscal_year", 1)))
+    bes = df(list(src.find({"source": {"$regex": "^BESCOM"}}, {"_id": 0}).sort("fiscal_year", 1)))
     if bes.empty:
         st.warning("No BESCOM data. Run: python -m ingestion.ingest_real --consumption-only")
     else:

@@ -43,5 +43,5 @@ city x connector type x vehicle model), `month_over_month_growth` (`$setWindowFi
 documents examined and mean execution time over 5 runs, plus time-range pruning evidence; see chapter 6.
 
 ## 5.7 Dashboard and tests
-Streamlit dashboard with 8 pages (`app/dashboard.py`). `tests/test_dwh.py` has 24 tests (cost, fault trigger
+Streamlit dashboard with 11 pages (`app/dashboard.py`). `tests/test_dwh.py` has 41 tests (cost, fault trigger
 and SCD2, nearest charger, OLAP operations, archive, load counts) that run on a throwaway database.

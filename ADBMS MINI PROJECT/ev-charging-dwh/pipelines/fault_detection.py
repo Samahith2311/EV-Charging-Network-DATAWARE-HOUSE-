@@ -46,6 +46,24 @@ def change_stream_monitor(db, stop_event=None):
         print(f"Change Stream unavailable ({e}). Use scan_and_detect() instead.")
 
 
+def _main():
+    """Run the Change Stream monitor as a worker: python -m pipelines.fault_detection (Ctrl+C to stop)."""
+    import os
+    from pymongo import MongoClient
+    from dotenv import load_dotenv
+    load_dotenv()
+    db = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"))[os.getenv("DB_NAME", "ev_charging_dw")]
+    if not is_replica_set(db):
+        raise SystemExit("not a replica set: Change Streams unavailable. Use scan_and_detect() "
+                         "(dashboard button) or see docs/replica_set.md")
+    stop = threading.Event()
+    try:
+        change_stream_monitor(db, stop)
+    except KeyboardInterrupt:
+        stop.set()
+        print("\nmonitor stopped")
+
+
 def start_background_monitor(db):
     """Launch change_stream_monitor in a daemon thread. Returns the stop_event."""
     stop_event = threading.Event()
@@ -98,3 +116,7 @@ def fault_summary(db):
         }},
         {"$sort": {"count": -1}},
     ]))
+
+
+if __name__ == "__main__":
+    _main()

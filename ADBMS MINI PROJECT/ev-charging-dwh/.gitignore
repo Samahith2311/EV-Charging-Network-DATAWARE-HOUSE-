@@ -3,3 +3,8 @@ __pycache__/
 *.pyc
 *.pyo
 ingestion/sources/
+
+# deployment
+.streamlit/secrets.toml
+dump/
+dump_bson/

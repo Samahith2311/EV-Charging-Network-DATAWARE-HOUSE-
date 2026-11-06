@@ -52,7 +52,7 @@ Rule: 3 or more failed/interrupted sessions on one connector within a rolling 24
 insert `charger_faults`, close the station's current `station_status_history` row, open a `maintenance` row, set the
 station to `maintenance`. It runs in `insert_session` (app level) or in a Change Stream monitor (replica set).
 Drawbacks: (a) not a real trigger: writers that bypass `services.session_service` skip it unless the Change
-Stream runs; (b) the Change Stream needs a replica set and this environment ran only the standalone fallback;
+Stream runs; (b) the Change Stream needs a replica set (verified on a local single-node replica set; the standalone fallback also works);
 (c) the monitor keeps no resume token, so events during downtime are missed (the scan fallback recovers
 them); (d) the four writes are not one transaction; (e) one bad connector puts the whole station in
 maintenance; (f) the unique partial index makes it idempotent but out-of-order inserts can be missed.
