@@ -418,3 +418,54 @@ def test_capacity_planning_ranks_and_classifies(db):
     assert by["quiet"]["failure_rate_pct"] == 75.0                      # 3 failures of 4 sessions
     assert by["quiet"]["reliability_score"] == 23.0                     # 100 - 75 - 2
     assert by["quiet"]["recommendation"] == "Repair / replace chargers first"
+
+
+# ── forecast and pricing ─────────────────────────────────────────────────────
+
+def _weekly(n_days=120, pattern=(10, 12, 11, 13, 20, 30, 25)):
+    import pandas as pd
+    idx = pd.date_range("2024-01-01", periods=n_days, freq="D")
+    return pd.Series([pattern[d.dayofweek] for d in idx], index=idx, dtype=float)
+
+
+def test_seasonal_forecast_reproduces_weekly_pattern():
+    from pipelines import forecast as fc
+    s = _weekly()
+    f = fc.seasonal_naive_forecast(s, 14)
+    assert len(f) == 14 and f.index[0] == s.index[-1] + __import__("pandas").Timedelta(days=1)
+    expected = [(10, 12, 11, 13, 20, 30, 25)[d.dayofweek] for d in f.index]
+    assert [round(v, 6) for v in f] == pytest.approx(expected, rel=1e-9)
+
+
+def test_backtest_perfect_on_periodic_series_and_beats_flat_baseline():
+    from pipelines import forecast as fc
+    b = fc.backtest(_weekly(), 30)
+    assert b["mape"] < 1e-6 and b["baseline_mape"] > 10 and len(b["actual"]) == 30
+
+
+def test_mape_ignores_zero_actuals():
+    import pandas as pd
+    from pipelines import forecast as fc
+    a = pd.Series([100.0, 0.0, 50.0]); f = pd.Series([90.0, 5.0, 60.0])
+    assert fc.mape(a, f) == pytest.approx((10 + 20) / 2)
+
+
+def test_pricing_rules_and_revenue_estimate():
+    import pandas as pd
+    from pipelines import forecast as fc
+    assert fc.suggested_change_pct(1.6, 0.6) == 10.0 and fc.suggested_change_pct(1.15, 0.6) == 5.0
+    assert fc.suggested_change_pct(0.55, 0.6) == -10.0 and fc.suggested_change_pct(0.9, 0.6) == 0.0
+    h = pd.DataFrame({"hour": range(4), "energy_kwh": [100.0, 100.0, 100.0, 400.0],
+                      "revenue_inr": [1000.0, 1000.0, 1000.0, 4000.0]})
+    t = fc.pricing_table(h, days=1, elasticity=-0.5).set_index("hour")
+    assert t.loc[3, "suggested_change_pct"] == 10.0                                   # 400 / mean 175 = 2.3x
+    assert t.loc[3, "est_revenue_change_per_day"] == pytest.approx(4000 * 1.1 * 0.95 - 4000)   # +180
+    assert t.loc[0, "suggested_change_pct"] == -10.0 and t.loc[0, "est_revenue_change_per_day"] < 0   # inelastic: discount loses
+
+
+def test_daily_energy_by_city_fills_missing_days(cube_db):
+    from pipelines import forecast as fc
+    w = fc.daily_energy_by_city(cube_db)
+    assert set(w.columns) == {"Pune", "Bangalore"}
+    assert len(w) == (datetime(2024, 2, 10) - datetime(2023, 12, 30)).days + 1        # every day present
+    assert w.loc["2024-01-03", "Pune"] == 200 and w.loc["2024-01-10", "Pune"] == 0

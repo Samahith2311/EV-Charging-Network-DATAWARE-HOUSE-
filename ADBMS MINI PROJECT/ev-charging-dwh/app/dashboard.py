@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 
 from pipelines import olap, spatial, fault_detection, performance as perf
 from services import live_sim
+from pipelines import forecast as fc
 
 load_dotenv()
 
@@ -151,6 +152,7 @@ PAGES = [
     "Real Consumption",
     "Live Monitor",
     "Capacity Planning",
+    "Forecast",
 ]
 
 with st.sidebar:
@@ -793,4 +795,57 @@ elif page == PAGES[9]:
         st.dataframe(view[show], use_container_width=True)
         st.download_button("Download CSV", view.drop(columns=["station_id"]).to_csv(index=False),
                            file_name="capacity_planning.csv", mime="text/csv")
+    _footer()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PAGE 11 — Forecast and pricing
+# ═════════════════════════════════════════════════════════════════════════════
+
+elif page == PAGES[10]:
+    st.title("Demand Forecast and Pricing")
+    st.warning("The charging sessions are synthetic. This page demonstrates the method; it does not predict "
+               "real demand.")
+    wide = fc.daily_energy_by_city(db)
+    if wide.empty:
+        st.info("No session data.")
+        st.stop()
+    choice = st.selectbox("City", ["All cities"] + list(wide.columns))
+    series = wide.sum(axis=1) if choice == "All cities" else wide[choice]
+
+    st.subheader("30-day forecast of daily energy (kWh)")
+    st.caption("Method: seasonal-naive. forecast = (mean of last 28 days) x (weekday index from the last 8 weeks). "
+               "Backtest: hide the last 30 days, forecast them, compare.")
+    bt = fc.backtest(series, 30)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Backtest MAPE (method)", f"{bt['mape']:.1f}%")
+    m2.metric("Backtest MAPE (flat baseline)", f"{bt['baseline_mape']:.1f}%")
+    m3.metric("Forecast horizon", "30 days")
+    future = fc.seasonal_naive_forecast(series, 30)
+    hist = series.tail(120)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=hist.index, y=hist.values, name="Actual", line=dict(color=ACCENT)))
+    fig.add_trace(go.Scatter(x=bt["forecast"].index, y=bt["forecast"].values, name="Backtest forecast",
+                             line=dict(color=WARNING, dash="dot")))
+    fig.add_trace(go.Scatter(x=future.index, y=future.values, name="Forecast", line=dict(color=NEUTRAL, dash="dash")))
+    fig.update_layout(title=f"Daily energy: {choice}", xaxis_title="Date", yaxis_title="kWh", **_chart_layout())
+    st.plotly_chart(fig, use_container_width=True)
+    if bt["mape"] > 25:
+        st.info("High error: a single city has only a few sessions per day, so daily energy is very noisy. "
+                "'All cities' is much more predictable.")
+    st.download_button("Download forecast CSV", future.rename("forecast_kwh").to_csv(),
+                       file_name="forecast.csv", mime="text/csv")
+
+    st.divider()
+    st.subheader("Dynamic pricing suggestion (rule-based)")
+    st.caption("Rules: load >= 1.25x the hourly average -> +10% price; >= 1.10x -> +5%; the quietest quarter of "
+               "hours (and <= 0.7x) -> -10%; otherwise no change.")
+    elast = st.slider("Assumed price elasticity of demand", -1.5, 0.0, fc.DEFAULT_ELASTICITY, 0.1,
+                      help="Assumption, not measured. -0.5 means a +10% price lowers demand by 5%.")
+    hourly, days = fc.hourly_profile(db, None if choice == "All cities" else choice)
+    pt = fc.pricing_table(hourly, days, elast)
+    st.dataframe(pt.rename(columns={"est_revenue_change_per_day": "ESTIMATED revenue change / day (INR)"}),
+                 use_container_width=True)
+    st.metric("Estimated net revenue change per day (INR)", f"{pt['est_revenue_change_per_day'].sum():,.0f}")
+    st.caption("This is an estimate that depends entirely on the elasticity assumption above.")
     _footer()
