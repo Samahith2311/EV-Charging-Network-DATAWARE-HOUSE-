@@ -303,9 +303,11 @@ def test_loader_counts_real_inserts_and_logs_rejects(db, tmp_path, monkeypatch):
 
 
 def test_generator_produces_requested_count_and_fault_targets():
+    import random
     import numpy as np
     import data_generator.generate_sessions as g
     g._CTX.clear()
+    random.seed(7); g.rng = np.random.default_rng(7)                    # deterministic: not order-dependent
     syn = g.gen_stations(25)                                             # 200 stations, as in the real run
     conns = g.gen_connectors(syn)
     veh = g.gen_vehicles(5); usr = g.gen_users(5)

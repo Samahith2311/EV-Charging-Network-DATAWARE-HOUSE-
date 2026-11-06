@@ -1,0 +1,11 @@
+# Theme: graphite surfaces, one amber accent. Component-level styling lives in app/dashboard.py.
+[theme]
+base = "dark"
+primaryColor = "#E3A857"
+backgroundColor = "#141415"
+secondaryBackgroundColor = "#19191b"
+textColor = "#ededed"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"

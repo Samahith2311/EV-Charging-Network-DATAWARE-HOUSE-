@@ -143,9 +143,11 @@ report/results/        generated outputs (CSV, PNG, markdown)
 ```
 
 ## Screenshots
-Add screenshots here after running the dashboard:
-- `docs/img/overview.png`: Overview page
+![Overview](docs/img/overview.png)
+
+![Query performance](docs/img/performance.png)
+
+Still to add (needs your own run):
 - `docs/img/drilldown.png`: Time Analytics drill-down
 - `docs/img/map.png`: map coloured by utilization
-- `docs/img/performance.png`: Performance page
 - `docs/img/demo_trigger.png`: terminal output of `scripts/demo_trigger.py`
