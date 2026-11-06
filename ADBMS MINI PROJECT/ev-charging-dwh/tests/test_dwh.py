@@ -469,3 +469,109 @@ def test_daily_energy_by_city_fills_missing_days(cube_db):
     assert set(w.columns) == {"Pune", "Bangalore"}
     assert len(w) == (datetime(2024, 2, 10) - datetime(2023, 12, 30)).days + 1        # every day present
     assert w.loc["2024-01-03", "Pune"] == 200 and w.loc["2024-01-10", "Pune"] == 0
+
+
+# ── resumable ingestion ──────────────────────────────────────────────────────
+
+class _Resp:
+    def __init__(self, data, status=200):
+        self._d, self.status_code, self.ok, self.headers = data, status, status < 400, {}
+
+    def json(self):
+        return self._d
+
+
+def _fake_api(pages_by_state, fail_after=None, log=None):
+    """Fake BEE API: pages_by_state = {state: n_pages}; 2 stations per page; optional drop after N calls."""
+    import requests
+    calls = {"n": 0}
+
+    def get(url, params=None, timeout=None):
+        calls["n"] += 1
+        if fail_after is not None and calls["n"] > fail_after:
+            raise requests.ConnectionError("drop")
+        st, pg = params["state"], params["page"]
+        if log is not None:
+            log.append((st, pg))
+        total = pages_by_state.get(st, 1)
+        items = [] if pg > total else [{"id": f"{st}-{pg}-{i}", "latitude": 18.5, "longitude": 73.8, "state": st,
+                  "city": "C", "address": f"addr {st} {pg} {i}",
+                  "chargers": [{"charger_kw": 22, "guns": [{"standard": "CCS2", "kw": 22}]}]} for i in range(2)]
+        return _Resp({"data": items, "meta": {"total_pages": total}})
+    return get
+
+
+@pytest.fixture()
+def ir(monkeypatch):
+    from ingestion import ingest_real
+    monkeypatch.setattr(ingest_real.time, "sleep", lambda s: None)      # no rate delay in tests
+    return ingest_real
+
+
+def test_ingest_bee_full_run_then_skip(db, ir):
+    log = []
+    assert ir.ingest_bee(db, states=["Alpha"], get=_fake_api({"Alpha": 3}, log=log)) == 6
+    assert db.ingest_state.find_one({"_id": "bee:Alpha"})["done"] is True
+    assert db.stations.count_documents({"source": "BEE_2024"}) == 6 and len(log) == 3
+    log.clear()
+    ir.ingest_bee(db, states=["Alpha"], get=_fake_api({"Alpha": 3}, log=log))
+    assert log == []                                                      # finished state is skipped, no API calls
+
+
+def test_ingest_bee_resumes_after_interruption(db, ir):
+    ir.ingest_bee(db, states=["Alpha"], get=_fake_api({"Alpha": 4}, fail_after=2))
+    st = db.ingest_state.find_one({"_id": "bee:Alpha"})
+    assert st["page"] == 2 and st["done"] is False and db.stations.count_documents({}) == 4
+    log = []
+    ir.ingest_bee(db, states=["Alpha"], get=_fake_api({"Alpha": 4}, log=log))
+    assert [p for _, p in log] == [3, 4]                                  # continues at page 3, not page 1
+    assert db.stations.count_documents({}) == 8 and db.ingest_state.find_one({"_id": "bee:Alpha"})["done"]
+
+
+def test_ingest_bee_existing_state_is_skipped_and_restart_overrides(db, ir):
+    db.stations.insert_one({"name": "x", "city": "c", "state": "Beta", "status": "active", "source": "BEE_2024",
+                            "valid_from": datetime(2024, 1, 1), "location": {"type": "Point", "coordinates": [1, 1]}})
+    log = []
+    ir.ingest_bee(db, states=["Beta"], get=_fake_api({"Beta": 1}, log=log))
+    assert log == []                                                      # already in database -> done
+    ir.ingest_bee(db, states=["Beta"], restart=True, get=_fake_api({"Beta": 1}, log=log))
+    assert log == [("Beta", 1)]
+
+
+def test_ingest_bescom_marks_hardcoded_source_and_migrates_old_label(db, ir):
+    db.analytics_summary.insert_one({"source": "BESCOM_OpenCity", "fiscal_year": "2022-23", "period": "2022-23"})
+    ir.ingest_bescom(db)
+    ir.ingest_bescom(db)                                                  # idempotent
+    docs = list(db.analytics_summary.find({"data_grain": "annual_utility"}))
+    assert len(docs) == 3 and {d["source"] for d in docs} == {ir.BESCOM_SOURCE}
+    assert "hard-coded" in ir.BESCOM_SOURCE and all("hard-coded" in d["values_note"] for d in docs)
+
+
+# ── export / import (Atlas migration fallback) ──────────────────────────────
+
+def test_export_import_roundtrip_keeps_docs_indexes_and_validator(db, tmp_path):
+    exp = _load_script("export_db")
+    add_station(db, "A", 73.85, 18.52)
+    add_station(db, "B", 73.90, 18.55)
+    db.charger_faults.insert_one({"connector_id": ObjectId(), "station_id": ObjectId(), "detected_at": datetime(2024, 1, 1),
+                                  "fault_type": "repeated_failure", "resolved": False})
+    meta = exp.export_db(db, str(tmp_path))
+    assert meta["stations"]["count"] == 2 and (tmp_path / "stations.jsonl").exists()
+    target = db.client[db.name + "_copy"]
+    try:
+        counts = exp.import_db(target, str(tmp_path))
+        assert counts["stations"] == 2 and counts["connectors"] == 2 and counts["charger_faults"] == 1
+        a = db.stations.find_one({"name": "A"}); b = target.stations.find_one({"name": "A"})
+        assert a == b                                                         # ObjectId, dates, GeoJSON survive
+        names = lambda d, c: {i["name"] for i in d[c].list_indexes()}
+        assert names(db, "charging_sessions") == names(target, "charging_sessions")
+        ix = {i["name"]: i for i in target.charger_faults.list_indexes()}
+        assert any(i.get("unique") and "partialFilterExpression" in i for i in ix.values())    # open-fault index kept
+        opts = target.command("listCollections", filter={"name": "stations"})["cursor"]["firstBatch"][0]["options"]
+        assert "validator" in opts                                            # validator kept
+        with pytest.raises(SystemExit):
+            exp.import_db(target, str(tmp_path))                              # refuses to overwrite without --drop
+        exp.import_db(target, str(tmp_path), drop=True)
+        assert target.stations.count_documents({}) == 2
+    finally:
+        db.client.drop_database(target.name)

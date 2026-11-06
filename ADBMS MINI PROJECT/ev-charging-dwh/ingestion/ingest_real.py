@@ -6,6 +6,12 @@ Ingest real Indian EV data into MongoDB:
 
 Usage:
     python -m ingestion.ingest_real [--bee-only] [--consumption-only] [--dry-run]
+                                    [--states "Bihar,Assam"] [--restart]
+
+BEE ingestion is resumable: progress (last completed page per state) is stored in the
+`ingest_state` collection. A re-run continues where it stopped; finished states are skipped.
+A state with no record but stations already in the database counts as done. --restart ignores
+all stored state. BESCOM numbers are hard-coded (see ingest_bescom) and marked in `source`.
 
 Never generates fictional records. Missing fields stored as null.
 Source attribution preserved on every document.
@@ -29,7 +35,10 @@ BEE_STATES = [
     "Gujarat","Rajasthan","Andhra Pradesh","Uttar Pradesh",
     "Kerala","West Bengal","Punjab","Haryana","Madhya Pradesh",
     "Odisha","Uttarakhand","Goa",
+    "Bihar","Assam","Chhattisgarh","Jharkhand","Himachal Pradesh","Jammu and Kashmir",
+    "Chandigarh","Puducherry","Tripura","Meghalaya","Manipur","Sikkim",
 ]
+STATE_COLL = "ingest_state"
 
 # Hyderabad (TSSPDCL) monthly CSVs — columns: circle,division,subdivision,section,area,catdesc,catcode,totservices,billdservices,units,load
 HYD_CSV = {
@@ -94,24 +103,46 @@ def map_standard(s):
 
 # ── BEE ingestion ─────────────────────────────────────────────────────────────
 
-def ingest_bee(db, dry_run=False):
+def _load_state(db, state, restart):
+    """Stored progress for a state, or None to start from page 1."""
+    if restart:
+        return None
+    st = db[STATE_COLL].find_one({"_id": f"bee:{state}"})
+    if st is None and db["stations"].count_documents({"source": "BEE_2024", "state": state}, limit=1):
+        return {"page": 0, "done": True, "note": "already in database"}
+    return st
+
+
+def ingest_bee(db, dry_run=False, restart=False, states=None, get=requests.get):
+    """Resumable BEE ingestion. `get` is injectable for tests. Returns total stations upserted."""
     stations_coll  = db["stations"]
     connectors_coll= db["connectors"]
     now = datetime.now(timezone.utc)
 
     total_stations = total_connectors = 0
+    summary = []
 
-    for state in BEE_STATES:
-        page = 1
+    for state in (states or BEE_STATES):
+        st = _load_state(db, state, restart)
+        if st and st.get("done"):
+            summary.append({"state": state, "pages": 0, "stations": 0, "connectors": 0,
+                            "status": "skipped (done)"})
+            print(f"  {state:20s} skipped (done)")
+            continue
+        page = st["page"] + 1 if st else 1
+        resumed = page > 1
+        state_stations = state_connectors = pages = 0
+        status = "done"
         while True:
             try:
-                r = requests.get(
+                r = get(
                     f"{BEE_BASE}/stations",
                     params={"state": state, "page": page, "limit": 100},
                     timeout=15,
                 )
             except requests.RequestException as e:
                 print(f"  BEE fetch error ({state} p{page}): {e}")
+                status = "error: fetch (re-run to resume)"
                 break
 
             if r.status_code == 429:
@@ -122,6 +153,7 @@ def ingest_bee(db, dry_run=False):
 
             if not r.ok:
                 print(f"  BEE {state} p{page}: HTTP {r.status_code}")
+                status = f"error: HTTP {r.status_code} (re-run to resume)"
                 break
 
             data = r.json()
@@ -186,6 +218,7 @@ def ingest_bee(db, dry_run=False):
 
             if not dry_run and station_ops:
                 res = stations_coll.bulk_write(station_ops, ordered=False)
+                state_stations += res.upserted_count + res.modified_count
                 total_stations += res.upserted_count + res.modified_count
 
                 # link connector station_id → station ObjectId
@@ -198,19 +231,32 @@ def ingest_bee(db, dry_run=False):
                             {"station_id": op["station_id"], "type": op["type"], "power_kw": op["power_kw"]}
                         ):
                             connectors_coll.insert_one(op)
+                            state_connectors += 1
                             total_connectors += 1
 
             meta = data.get("meta", {})
             total_pages = meta.get("total_pages", 1)
+            pages += 1
             print(f"  BEE {state:20s} p{page}/{total_pages} — {len(items)} stations", end="\r")
+            if not dry_run:       # checkpoint after every page so a crash resumes here
+                db[STATE_COLL].update_one({"_id": f"bee:{state}"}, {"$set": {
+                    "state": state, "page": page, "total_pages": total_pages, "done": False,
+                    "updated_at": datetime.now(timezone.utc)}}, upsert=True)
             if page >= total_pages:
                 break
             page += 1
             time.sleep(RATE_DELAY)
 
-        print()
+        if status == "done" and not dry_run:
+            db[STATE_COLL].update_one({"_id": f"bee:{state}"}, {"$set": {
+                "state": state, "done": True, "updated_at": datetime.now(timezone.utc)}}, upsert=True)
+        summary.append({"state": state, "pages": pages, "stations": state_stations,
+                        "connectors": state_connectors, "status": status + (" (resumed)" if resumed else "")})
+        print(" " * 70, end="\r")
+        print(f"  {state:20s} pages {pages:3d}  stations {state_stations:5d}  connectors {state_connectors:5d}  {summary[-1]['status']}")
 
-    print(f"BEE: {total_stations} stations upserted, {total_connectors} connectors inserted")
+    errors = sum(1 for x in summary if x["status"].startswith("error"))
+    print(f"BEE: {total_stations} stations upserted, {total_connectors} connectors inserted ({errors} state(s) with errors)")
     return total_stations
 
 
@@ -281,19 +327,17 @@ def ingest_hyderabad(db, dry_run=False):
 
 # ── BESCOM annual CSV ingestion ───────────────────────────────────────────────
 
-def ingest_bescom(db, dry_run=False):
-    coll = db["analytics_summary"]
-    try:
-        r = requests.get(BESCOM_CSV_URL, timeout=20)
-        r.raise_for_status()
-    except requests.RequestException as e:
-        print(f"BESCOM fetch failed: {e}")
-        return 0
+BESCOM_SOURCE = "BESCOM_OpenCity (hard-coded values)"
+BESCOM_OLD_SOURCE = "BESCOM_OpenCity"      # label used before the values were marked as hard-coded
 
-    # BESCOM CSV is wide-format: rows=metrics, cols=years
-    # Parse manually since it's a pivot table
-    raw = r.text.strip().splitlines()
-    # Expect header row with year columns
+
+def ingest_bescom(db, dry_run=False):
+    """
+    BESCOM annual figures. The numbers below are HARD-CODED, copied by hand from the OpenCity table
+    (the CSV is wide-format and is not parsed), so they are labelled as such in `source` and
+    `values_note`. No download is made, so this also works offline; BESCOM_CSV_URL is kept as `source_url`.
+    """
+    coll = db["analytics_summary"]
     docs = [
         {"fiscal_year": "2022-23", "lt_stations": 330,    "lt_units_kwh": 2295349,  "lt_revenue_inr": 17605834, "lt_collected_inr": 15566204, "ht_stations": 14,   "ht_units_kwh": 9861717,  "ht_revenue_inr": 74510369, "ht_collected_inr": 65092921},
         {"fiscal_year": "2021-22", "lt_stations": 79,     "lt_units_kwh": 326166,   "lt_revenue_inr": 2735054,  "lt_collected_inr": 2474837,  "ht_stations": None, "ht_units_kwh": None,     "ht_revenue_inr": None,     "ht_collected_inr": None},
@@ -306,14 +350,16 @@ def ingest_bescom(db, dry_run=False):
             **d,
             "city":       "Bangalore",
             "state":      "Karnataka",
-            "source":     "BESCOM_OpenCity",
+            "source":     BESCOM_SOURCE,
+            "source_url": BESCOM_CSV_URL,
+            "values_note": "hard-coded from the OpenCity table; CSV not parsed",
             "licence":    "Other (Public Domain)",
             "data_grain": "annual_utility",
             "period":     d["fiscal_year"],
             "period_date": _fiscal_to_dt(d["fiscal_year"]),
         }
         ops.append(UpdateOne(
-            {"source": "BESCOM_OpenCity", "fiscal_year": d["fiscal_year"]},
+            {"source": {"$in": [BESCOM_SOURCE, BESCOM_OLD_SOURCE]}, "fiscal_year": d["fiscal_year"]},
             {"$setOnInsert": {"_id": ObjectId()}, "$set": doc},
             upsert=True,
         ))
@@ -348,6 +394,8 @@ def main():
     ap.add_argument("--bee-only",         action="store_true")
     ap.add_argument("--consumption-only", action="store_true")
     ap.add_argument("--dry-run",          action="store_true")
+    ap.add_argument("--restart",          action="store_true", help="ignore stored BEE progress")
+    ap.add_argument("--states",           help='comma-separated BEE states, e.g. "Bihar,Assam"')
     args = ap.parse_args()
 
     client = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"))
@@ -355,7 +403,8 @@ def main():
 
     if not args.consumption_only:
         print("=== BEE station ingestion ===")
-        ingest_bee(db, dry_run=args.dry_run)
+        ingest_bee(db, dry_run=args.dry_run, restart=args.restart,
+                   states=[x.strip() for x in args.states.split(",")] if args.states else None)
 
     if not args.bee_only:
         print("=== Hyderabad monthly consumption ===")
