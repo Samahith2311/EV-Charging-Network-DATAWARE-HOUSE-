@@ -337,3 +337,51 @@ def test_only_open_history_row_is_labelled_current():
     assert label({"valid_to": None, "reason": "normal"}) == "current"
     assert label({"valid_to": datetime(2024, 1, 1), "reason": "current"}) == "normal"      # legacy closed row
     assert label({"valid_to": datetime(2024, 1, 1), "reason": "fault:abc"}) == "fault:abc"
+
+
+# ── live simulation ──────────────────────────────────────────────────────────
+
+def _sim_ctx(db, n=2):
+    import random
+    from services import live_sim
+    stations, conns = {}, []
+    for i in range(n):
+        sid, cid = add_station(db, f"S{i}", 73.85 + i / 100, 18.52)
+        db.stations.update_one({"_id": sid}, {"$set": {"source": "synthetic"}})
+        stations[sid] = db.stations.find_one({"_id": sid})
+        conns.append(db.connectors.find_one({"_id": cid}))
+    return live_sim, random.Random(1), {"stations": stations, "conns": conns, "problem": conns[:1],
+                                         "vehicles": list(db.vehicles.find()), "users": list(db.users.find())}
+
+
+def test_live_tick_goes_through_insert_path(db):
+    live_sim, rng, ctx = _sim_ctx(db)
+    r = live_sim.tick(db, ctx, rng, burst_prob=0.0)
+    doc = db.charging_sessions.find_one({"simulated": True})
+    assert r["sessions"] == 1 and doc["status"] == "completed"
+    assert doc["cost_inr"] > 0 and doc["time_key"] > 2020000000 and doc["tariff_rate"] in (4.5, 7.0, 7.5, 9.0, 12.0, 14.0)
+
+
+def test_live_burst_raises_fault_and_stats_see_it(db):
+    live_sim, rng, ctx = _sim_ctx(db)
+    r = live_sim.tick(db, ctx, rng, burst_prob=1.0)
+    assert r["sessions"] == 3 and len(r["faults"]) == 1
+    stats = live_sim.live_stats(db)
+    assert stats["open_faults"] == 1 and stats["stations_in_maintenance"] == 1 and stats["sessions_last_hour"] == 3
+    # the station in maintenance receives no further normal sessions
+    for _ in range(10):
+        live_sim.tick(db, ctx, rng, burst_prob=0.0)
+    down = ctx["problem"][0]["station_id"]
+    assert db.charging_sessions.count_documents({"station_id": down}) == 3
+
+
+def test_live_repair_and_cleanup_restore_state(db):
+    from datetime import timezone
+    live_sim, rng, ctx = _sim_ctx(db)
+    live_sim.tick(db, ctx, rng, burst_prob=1.0)
+    assert live_sim.repair_old_faults(db, older_than_s=0) == 1
+    assert live_sim.live_stats(db)["open_faults"] == 0 and db.stations.count_documents({"status": "maintenance"}) == 0
+    live_sim.tick(db, ctx, rng, burst_prob=1.0)                      # second burst after the repair
+    assert live_sim.cleanup(db) > 0
+    assert db.charging_sessions.count_documents({}) == 0 and db.charger_faults.count_documents({}) == 0
+    assert db.stations.count_documents({"status": "maintenance"}) == 0

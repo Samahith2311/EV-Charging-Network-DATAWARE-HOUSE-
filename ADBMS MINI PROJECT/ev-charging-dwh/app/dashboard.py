@@ -15,6 +15,7 @@ from pymongo import MongoClient
 from dotenv import load_dotenv
 
 from pipelines import olap, spatial, fault_detection, performance as perf
+from services import live_sim
 
 load_dotenv()
 
@@ -148,6 +149,7 @@ PAGES = [
     "Fault Monitoring",
     "Performance",
     "Real Consumption",
+    "Live Monitor",
 ]
 
 with st.sidebar:
@@ -699,4 +701,43 @@ elif page == PAGES[7]:
         st.plotly_chart(fig3, use_container_width=True)
         st.dataframe(bes.drop(columns=[c for c in ("period_date", "source", "data_grain") if c in bes.columns]),
                      use_container_width=True)
+    _footer()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PAGE 9 — Live Monitor
+# ═════════════════════════════════════════════════════════════════════════════
+
+elif page == PAGES[8]:
+    st.title("Live Monitor")
+    st.caption("Auto-refreshing view of new sessions and faults. Generate traffic with "
+               "`python scripts/simulate_live.py --rate 0.5 --duration 120`.")
+    auto = st.toggle("Auto-refresh every 5 s", value=True)
+
+    @st.fragment(run_every=5 if auto else None)
+    def live_panel():
+        s = live_sim.live_stats(db)
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Sessions in last hour", f"{s['sessions_last_hour']:,}")
+        k2.metric("Open faults", f"{s['open_faults']:,}")
+        k3.metric("Stations in maintenance", f"{s['stations_in_maintenance']:,}")
+        k4.metric("Simulated sessions", f"{s['simulated_sessions']:,}")
+        faults = df(fault_detection.open_faults(db, limit=20))
+        if faults.empty:
+            st.success("No open faults.")
+        else:
+            st.error(f"{len(faults)} open fault(s): 3+ failed/interrupted sessions on a connector within 24 h.")
+            cols = [c for c in ["detected_at", "station_name", "city", "connector_type", "fault_type"] if c in faults]
+            st.dataframe(faults[cols], use_container_width=True)
+        st.subheader("Newest sessions")
+        newest = df(live_sim.newest_sessions(db, 15))
+        if newest.empty:
+            st.info("No sessions yet.")
+        else:
+            st.dataframe(newest, use_container_width=True)
+        if s["sessions_last_hour"] == 0:
+            st.info("Nothing in the last hour. Start the simulator to see live updates.")
+        st.caption(f"Refreshed {live_sim.utcnow():%H:%M:%S} UTC")
+
+    live_panel()
     _footer()
