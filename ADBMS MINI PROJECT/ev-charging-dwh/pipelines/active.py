@@ -219,7 +219,7 @@ def backfill_historic_faults(db, repair_hours=12):
                          "valid_to": f["resolved_at"], "reason": f"fault:{f['_id']}"})
             cur_from = f["resolved_at"]
         rows.append({"station_id": s["_id"], "status": "active", "valid_from": cur_from,
-                     "valid_to": None, "reason": "current"})
+                     "valid_to": None, "reason": "normal"})
     if rows:
         db["station_status_history"].insert_many(rows)
     return len(faults)

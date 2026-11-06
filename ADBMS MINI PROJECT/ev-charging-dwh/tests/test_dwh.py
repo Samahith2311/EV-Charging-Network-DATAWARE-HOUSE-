@@ -319,3 +319,21 @@ def test_generator_produces_requested_count_and_fault_targets():
     from collections import Counter
     worst = sum(n for _, n in Counter(d["connector_id"] for d in bad).most_common(g.N_PROBLEM_CONNECTORS))
     assert worst >= 0.7 * len(bad)                                       # failures cluster on the problem connectors
+
+
+# ── demo script label ───────────────────────────────────────────────────────
+
+def _load_script(name):
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", f"{name}.py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_only_open_history_row_is_labelled_current():
+    label = _load_script("demo_trigger").row_label
+    assert label({"valid_to": None, "reason": "normal"}) == "current"
+    assert label({"valid_to": datetime(2024, 1, 1), "reason": "current"}) == "normal"      # legacy closed row
+    assert label({"valid_to": datetime(2024, 1, 1), "reason": "fault:abc"}) == "fault:abc"

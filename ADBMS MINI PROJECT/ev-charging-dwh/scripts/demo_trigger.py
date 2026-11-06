@@ -21,6 +21,13 @@ from pipelines.fault_detection import start_background_monitor, is_replica_set
 load_dotenv()
 
 
+def row_label(r):
+    """Only the open row (valid_to is None) is the current one; a closed row shows why it was created."""
+    if r["valid_to"] is None:
+        return "current"
+    return "normal" if r.get("reason") == "current" else r.get("reason", "")
+
+
 def show(db, sid, title):
     st = db["stations"].find_one({"_id": sid}, {"name": 1, "status": 1})
     print(f"\n=== {title} ===")
@@ -33,7 +40,7 @@ def show(db, sid, title):
     print("station_status_history (newest first):")
     for r in db["station_status_history"].find({"station_id": sid}).sort("valid_from", -1).limit(4):
         end = f"{r['valid_to']:%H:%M:%S}" if r["valid_to"] else "NOW (open)"
-        print(f"  {r['status']:<12} {r['valid_from']:%Y-%m-%d %H:%M:%S} -> {end:<12} {r.get('reason')}")
+        print(f"  {r['status']:<12} {r['valid_from']:%Y-%m-%d %H:%M:%S} -> {end:<12} {row_label(r)}")
 
 
 def pick_target(db):
