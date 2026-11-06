@@ -8,12 +8,12 @@ import os
 from datetime import datetime, timedelta, timezone
 from pymongo import MongoClient, ASCENDING
 from dotenv import load_dotenv
+from pipelines.active import PEAK_HOURS
 
 load_dotenv()
 
 DIM_START = datetime(2022, 1, 1, tzinfo=timezone.utc)
 DIM_END   = datetime(2024, 12, 31, 23, tzinfo=timezone.utc)
-PEAK_HOURS = set(range(8, 11)) | set(range(18, 23))   # same rule as the generator
 
 
 def _season(month):

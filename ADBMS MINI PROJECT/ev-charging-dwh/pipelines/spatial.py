@@ -5,7 +5,19 @@ Requires 2dsphere index on stations.location and charging_sessions.location.
 
 
 def nearest_available_stations(db, lon, lat, radius_km=10, limit=10):
-    """$geoNear: stations within radius_km, nearest first, with available connectors."""
+    """Dashboard entry point: nearest ACTIVE stations with any available connector."""
+    return nearest_charger(db, lat, lon, None, radius_km, limit)
+
+
+def nearest_charger(db, lat, lon, connector_type=None, radius_km=25, limit=5):
+    """
+    Procedure equivalent of nearest_charger(lat, lon, connector_type).
+    $geoNear (2dsphere) restricted to ACTIVE stations, nearest first; only stations that have
+    an AVAILABLE connector of the requested type (any type when None) are returned.
+    """
+    cond = [{"$eq": ["$$this.status", "available"]}]
+    if connector_type:
+        cond.append({"$eq": ["$$this.type", connector_type]})
     return list(db["stations"].aggregate([
         {"$geoNear": {
             "near":          {"type": "Point", "coordinates": [lon, lat]},
@@ -25,7 +37,7 @@ def nearest_available_stations(db, lon, lat, radius_km=10, limit=10):
                 "$size": {
                     "$filter": {
                         "input": "$connectors",
-                        "cond":  {"$eq": ["$$this.status", "available"]},
+                        "cond":  {"$and": cond},
                     }
                 }
             },

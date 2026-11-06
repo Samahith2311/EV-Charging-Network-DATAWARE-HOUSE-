@@ -1,100 +1,56 @@
 """
-Fault detection — two modes:
-  1. change_stream_monitor(db): blocking; requires MongoDB replica set.
-     Watches charging_sessions for failed/interrupted inserts, auto-inserts faults.
-  2. scan_and_detect(db): one-shot scan; works on standalone MongoDB.
-     Same logic as generate_sessions.detect_faults but callable from the dashboard.
+Fault detection - two modes, ONE rule (pipelines.active.apply_fault_rule):
+  1. change_stream_monitor(db): blocking; needs a replica set (see docs/replica_set.md).
+     Reacts to every failed/interrupted insert, whoever inserts it (true trigger behaviour).
+  2. scan_and_detect(db): fallback for standalone MongoDB. Scans connectors that had a
+     failure in the last 24 h and applies the same rule. Call it from a scheduler/dashboard.
 """
 import threading
-from datetime import datetime, timezone
-from pymongo import MongoClient
-from bson import ObjectId
+from datetime import datetime, timedelta, timezone
+from pipelines.active import apply_fault_rule, FAIL_STATUSES, FAULT_WINDOW_HOURS
 
 
-FAULT_THRESHOLD = 3   # failures per connector per day before fault is raised
+def is_replica_set(db):
+    """Change Streams need a replica set (or sharded cluster)."""
+    return bool(db.client.admin.command("hello").get("setName"))
 
 
-def _upsert_fault(faults_coll, connector_id, station_id, day):
-    if not faults_coll.find_one({"connector_id": connector_id, "resolved": False}):
-        faults_coll.insert_one({
-            "connector_id": connector_id,
-            "station_id":   station_id,
-            "detected_at":  day,
-            "fault_type":   "repeated_failure",
-            "resolved_at":  None,
-            "resolved":     False,
-        })
-
-
-def scan_and_detect(db):
-    """App-level fault scan. Returns count of new faults inserted."""
-    pipeline = [
-        {"$match": {"status": {"$in": ["failed", "interrupted"]}}},
-        {"$group": {
-            "_id": {
-                "connector_id": "$connector_id",
-                "station_id":   "$station_id",
-                "day": {"$dateTrunc": {"date": "$start_time", "unit": "day"}},
-            },
-            "count": {"$sum": 1},
-        }},
-        {"$match": {"count": {"$gte": FAULT_THRESHOLD}}},
-    ]
-    faults_coll = db["charger_faults"]
-    inserted = 0
-    for hit in db["charging_sessions"].aggregate(pipeline):
-        k = hit["_id"]
-        _upsert_fault(faults_coll, k["connector_id"], k["station_id"], k["day"])
-        inserted += 1
-    return inserted
+def scan_and_detect(db, as_of=None):
+    """App-level fallback. Returns the number of new faults raised."""
+    as_of = as_of or datetime.now(timezone.utc)
+    recent = db["charging_sessions"].distinct("connector_id", {
+        "status": {"$in": FAIL_STATUSES},
+        "start_time": {"$gt": as_of - timedelta(hours=FAULT_WINDOW_HOURS), "$lte": as_of}})
+    return sum(1 for cid in recent if apply_fault_rule(db, cid, at=as_of))
 
 
 def change_stream_monitor(db, stop_event=None):
     """
-    Blocking Change Stream watcher. Run in a background thread.
-    stop_event: threading.Event — set it to stop the loop.
-    Falls back silently if the deployment is not a replica set.
+    Blocking Change Stream watcher (run in a thread). Stops when stop_event is set.
+    On a standalone server it prints why and returns, so callers fall back to scan_and_detect().
     """
-    pipeline = [{"$match": {
-        "operationType": "insert",
-        "fullDocument.status": {"$in": ["failed", "interrupted"]},
-    }}]
-    faults_coll = db["charger_faults"]
-    connector_fail_counts = {}   # (connector_id, day) → count in-memory window
-
+    pipeline = [{"$match": {"operationType": "insert",
+                            "fullDocument.status": {"$in": FAIL_STATUSES}}}]
     try:
-        with db["charging_sessions"].watch(pipeline, full_document="updateLookup") as stream:
-            print("Change Stream: watching charging_sessions…")
-            for change in stream:
-                if stop_event and stop_event.is_set():
-                    break
-                doc = change.get("fullDocument", {})
-                cid = doc.get("connector_id")
-                sid = doc.get("station_id")
-                st  = doc.get("start_time")
-                if not (cid and sid and st):
+        with db["charging_sessions"].watch(pipeline, max_await_time_ms=500) as stream:
+            print("Change Stream: watching charging_sessions ...")
+            while stream.alive and not (stop_event and stop_event.is_set()):
+                change = stream.try_next()
+                if change is None:
                     continue
-                day = st.replace(hour=0, minute=0, second=0, microsecond=0,
-                                 tzinfo=timezone.utc)
-                key = (cid, day)
-                connector_fail_counts[key] = connector_fail_counts.get(key, 0) + 1
-                if connector_fail_counts[key] >= FAULT_THRESHOLD:
-                    _upsert_fault(faults_coll, cid, sid, day)
-    except Exception as e:
-        # Standalone deployments don't support Change Streams
+                doc = change["fullDocument"]
+                fid = apply_fault_rule(db, doc["connector_id"], at=doc["start_time"])
+                if fid:
+                    print(f"Change Stream: fault {fid} raised for connector {doc['connector_id']}")
+    except Exception as e:   # standalone: OperationFailure "only supported on replica sets"
         print(f"Change Stream unavailable ({e}). Use scan_and_detect() instead.")
 
 
 def start_background_monitor(db):
     """Launch change_stream_monitor in a daemon thread. Returns the stop_event."""
     stop_event = threading.Event()
-    t = threading.Thread(
-        target=change_stream_monitor,
-        args=(db, stop_event),
-        daemon=True,
-        name="fault-monitor",
-    )
-    t.start()
+    threading.Thread(target=change_stream_monitor, args=(db, stop_event),
+                     daemon=True, name="fault-monitor").start()
     return stop_event
 
 

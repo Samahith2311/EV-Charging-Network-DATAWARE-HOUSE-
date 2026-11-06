@@ -14,6 +14,8 @@ from pymongo import MongoClient
 from pymongo.errors import BulkWriteError
 from bson import ObjectId
 from dotenv import load_dotenv
+from pipelines.active import calc_cost, rate_for, tariff_name_for, backfill_historic_faults
+from pipelines.warehouse import build_fact_station_downtime
 
 load_dotenv()
 fake = Faker("en_IN")
@@ -74,12 +76,6 @@ def rand_point(lat, lon, radius_deg=0.3):
             round(lat + rng.uniform(-radius_deg, radius_deg), 6),
         ]
     }
-
-def peak_rate(tariff, start_dt):
-    h = start_dt.hour
-    if 7 <= h <= 10 or 18 <= h <= 22:
-        return tariff["peak_rate"]
-    return tariff["offpeak_rate"]
 
 N_PROBLEM_CONNECTORS = 7      # clustered failures -> real fault-detection targets
 P_FAIL_PROBLEM       = 0.70   # failure prob. on a problem connector
@@ -205,13 +201,14 @@ def gen_sessions(n, stations, connectors, vehicles, users, tariffs):
     weights /= weights.sum()
     picks = rng.choice(len(conn_list), size=n, p=weights)
 
+    tariffs_by_name = {t["name"]: t for t in tariffs}
     docs = []
     for i in picks:
         conn     = conn_list[i]
         station  = st_by_id[conn["station_id"]]
         vehicle  = random.choice(vehicles)
         user     = random.choice(users)
-        tariff   = random.choice(tariffs)
+        tariff   = tariffs_by_name[tariff_name_for(conn["type"])]   # tariff follows connector type
 
         is_problem = conn["_id"] in problem_ids
         failing = rng.random() < (P_FAIL_PROBLEM if is_problem else P_FAIL_BASE)
@@ -227,18 +224,18 @@ def gen_sessions(n, stations, connectors, vehicles, users, tariffs):
             status = "failed" if rng.random() < 0.5 else "interrupted"
         else:
             status = "in_progress" if rng.random() < 0.003 else "completed"
-        rate     = peak_rate(tariff, start_dt)
+        rate     = rate_for(conn["type"], start_dt, tariffs_by_name)
 
         if status == "completed":
             duration_min = float(rng.integers(15, 120))
             energy_kwh   = round(min(conn["power_kw"] * duration_min / 60,
                                      vehicle["battery_kwh"] * 0.9), 2)
-            cost_inr     = round(energy_kwh * rate, 2)
+            cost_inr     = calc_cost(conn["type"], energy_kwh, start_dt, tariffs_by_name)
             end_dt       = start_dt + timedelta(minutes=duration_min)
         elif status in ("failed", "interrupted"):
             duration_min = float(rng.integers(1, 15))
             energy_kwh   = round(float(rng.uniform(0, 2)), 2)
-            cost_inr     = round(energy_kwh * rate, 2)
+            cost_inr     = calc_cost(conn["type"], energy_kwh, start_dt, tariffs_by_name)
             end_dt       = start_dt + timedelta(minutes=duration_min)
         else:
             duration_min = energy_kwh = cost_inr = end_dt = None
@@ -263,37 +260,6 @@ def gen_sessions(n, stations, connectors, vehicles, users, tariffs):
             "tariff_rate":    rate,
         })
     return docs
-
-# ── Fault detection (app-level) ───────────────────────────────────────────────
-
-def detect_faults(db):
-    pipeline = [
-        {"$match": {"status": {"$in": ["failed", "interrupted"]}}},
-        {"$group": {
-            "_id": {
-                "connector_id": "$connector_id",
-                "station_id":   "$station_id",
-                "day": {"$dateTrunc": {"date": "$start_time", "unit": "day"}}
-            },
-            "count": {"$sum": 1}
-        }},
-        {"$match": {"count": {"$gte": 3}}},
-    ]
-    faults_coll = db["charger_faults"]
-    inserted = 0
-    for hit in db["charging_sessions"].aggregate(pipeline):
-        key = hit["_id"]
-        if not faults_coll.find_one({"connector_id": key["connector_id"], "resolved": False}):
-            faults_coll.insert_one({
-                "connector_id": key["connector_id"],
-                "station_id":   key["station_id"],
-                "detected_at":  key["day"],
-                "fault_type":   "repeated_failure",
-                "resolved_at":  None,
-                "resolved":     False,
-            })
-            inserted += 1
-    return inserted
 
 REJECT_LOG = "reports/load_rejects.log"
 
@@ -396,9 +362,9 @@ def main():
         print("  status mix:", {d["_id"]: d["n"] for d in db["charging_sessions"].aggregate(
             [{"$group": {"_id": "$status", "n": {"$sum": 1}}}])})
 
-    print("Running fault detection...")
-    n = detect_faults(db)
-    print(f"  faults inserted: {n}")
+    print("Replaying fault rule over history (3 failures / connector / 24h) ...")
+    n = backfill_historic_faults(db)
+    print(f"  faults: {n}; fact_station_downtime rows: {build_fact_station_downtime(db)}")
     print("Done.")
     client.close()
 

@@ -154,6 +154,9 @@ INDEXES = {
     "charger_faults": [
         ([("connector_id", ASCENDING), ("detected_at", DESCENDING)], {}),
         ([("resolved", ASCENDING)], {}),
+        # at most one OPEN fault per connector: makes the fault trigger race-safe
+        ([("connector_id", ASCENDING)],
+         {"unique": True, "partialFilterExpression": {"resolved": False}}),
     ],
     "station_status_history": [
         ([("station_id", ASCENDING), ("valid_from", DESCENDING)], {}),
