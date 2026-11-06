@@ -9,6 +9,8 @@ import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
 import pandas as pd
+from calendar import monthrange
+from datetime import date, datetime, time as dtime, timedelta
 from pymongo import MongoClient
 from dotenv import load_dotenv
 
@@ -145,6 +147,7 @@ PAGES = [
     "Geospatial Map",
     "Fault Monitoring",
     "Performance",
+    "Real Consumption",
 ]
 
 with st.sidebar:
@@ -185,15 +188,22 @@ if page == PAGES[0]:
     st.title("EV Charging Network — Overview")
     st.caption("Live statistics from the MongoDB data warehouse.")
 
-    kpi = olap.kpi_overview(db)
+    rng = st.date_input("Date range", value=(date(2022, 1, 1), date(2024, 12, 31)),
+                        min_value=date(2022, 1, 1), max_value=date(2024, 12, 31))
+    if len(rng) != 2:
+        st.info("Pick an end date to apply the range.")
+        st.stop()
+    kpi = olap.kpi_overview(db, datetime.combine(rng[0], dtime.min),
+                            datetime.combine(rng[1] + timedelta(days=1), dtime.min))
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Sessions",     f"{kpi.get('total_sessions', 0):,}")
     c2.metric("Total Energy (kWh)", f"{kpi.get('total_energy_kwh', 0):,.0f}")
     c3.metric("Total Revenue (INR)",f"Rs {kpi.get('total_revenue_inr', 0):,.0f}")
     c4.metric("Active Stations",    f"{kpi.get('active_stations', 0):,}")
 
-    c5, c6, c7, _ = st.columns(4)
-    c5.metric("Fault Events",        f"{kpi.get('total_faults', 0):,}")
+    c5, c6, c7, c8 = st.columns(4)
+    c8.metric("Open Faults", f"{db['charger_faults'].count_documents({'resolved': False}):,}")
+    c5.metric("Failed / Interrupted Sessions", f"{kpi.get('total_faults', 0):,}")
     c6.metric("Avg Duration (min)",  f"{kpi.get('avg_duration_min', 0):.1f}")
     c7.metric("Avg Energy / Session",f"{kpi.get('avg_energy_kwh', 0):.2f} kWh")
 
@@ -229,7 +239,30 @@ if page == PAGES[0]:
 elif page == PAGES[1]:
     st.title("Time Analytics")
     st.caption("Charging session patterns over time.")
-    tab1, tab2, tab3, tab4 = st.tabs(["Hourly", "Daily", "Monthly", "7-Day Rolling"])
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(["Hourly", "Daily", "Monthly", "7-Day Rolling", "Drill-down"])
+
+    with tab5:
+        st.caption("OLAP drill-down: year, then month, then day, then hour.")
+        d1, d2, d3 = st.columns(3)
+        year = d1.selectbox("Year", [2022, 2023, 2024], index=2)
+        month = d2.selectbox("Month", ["All"] + list(range(1, 13)))
+        day = None
+        if month != "All":
+            day = d3.selectbox("Day", ["All"] + list(range(1, monthrange(year, month)[1] + 1)))
+        m = None if month == "All" else month
+        dd = None if day in (None, "All") else day
+        level = "month" if m is None else "day" if dd is None else "hour"
+        rows = df(olap.drill_down(db, year, m, dd))
+        if not rows.empty:
+            rows["period"] = pd.to_datetime(rows["_id"])
+            fig = px.bar(rows, x="period", y="sessions", color="energy_kwh", color_continuous_scale="Teal",
+                         title=f"Sessions per {level}" + (f" in {year}" if m is None else f" in {year}-{m:02d}"
+                                                          + ("" if dd is None else f"-{dd:02d}")))
+            fig.update_layout(**_chart_layout())
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(rows.drop(columns=["_id"]), use_container_width=True)
+        else:
+            st.info("No sessions in this period.")
 
     with tab1:
         data = df(olap.sessions_by_hour(db))
@@ -344,9 +377,16 @@ elif page == PAGES[3]:
     st.title("Station Utilization")
     st.caption("Top performing stations by sessions and revenue.")
     limit = st.slider("Number of stations to show", 5, 50, 20)
-    data  = df(olap.station_utilization(db, limit=limit))
+    f1, f2, f3 = st.columns(3)
+    sel_cities = f1.multiselect("City (slice/dice)", sorted(db["charging_sessions"].distinct("station_city")))
+    sel_types = f2.multiselect("Connector type", sorted(db["charging_sessions"].distinct("connector_type")))
+    wk = f3.radio("Days", ["All", "Weekend", "Weekday"], horizontal=True)
+    data = df(olap.station_utilization(db, limit=limit, cities=sel_cities, connector_types=sel_types,
+                                       weekend={"All": None, "Weekend": True, "Weekday": False}[wk]))
 
     if not data.empty:
+        st.download_button("Download CSV", data.drop(columns=["_id"]).to_csv(index=False),
+                           file_name="station_utilization.csv", mime="text/csv")
         data["label"] = data.apply(
             lambda r: r.get("station_name") or str(r["_id"]), axis=1)
         col1, col2 = st.columns(2)
@@ -397,10 +437,28 @@ elif page == PAGES[4]:
         "Tamil Nadu", "Gujarat", "West Bengal", "Rajasthan",
         "Andhra Pradesh", "Kerala", "Uttar Pradesh",
     ])
-    stations = spatial.all_stations_geo(
+    colour_by = st.radio("Colour stations by", ["Status", "Utilization (synthetic stations)"], horizontal=True)
+    util_mode = colour_by.startswith("Util")
+    stations = [] if util_mode else spatial.all_stations_geo(
         db, state=None if state_filter == "All" else state_filter)
 
-    if stations:
+    if util_mode:
+        util = df(olap.station_utilization_pct(db)).rename(columns={"_id": "station_id"})
+        locs = {s["_id"]: s for s in db["stations"].find({"_id": {"$in": list(util["station_id"])}},
+                                                          {"name": 1, "location": 1})}
+        util["lat"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][1])
+        util["lon"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][0])
+        util["name"] = util["station_id"].map(lambda i: locs[i]["name"])
+        fig = px.scatter_mapbox(util, lat="lat", lon="lon", color="utilization_pct",
+                                color_continuous_scale="RdYlGn", range_color=(0, 100),
+                                hover_name="name", hover_data={"city": True, "sessions": True, "class": True,
+                                                               "lat": False, "lon": False},
+                                mapbox_style="open-street-map", zoom=4, center={"lat": 20.5, "lon": 78.9},
+                                title="Station utilization (% of busiest station in the same city)")
+        fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=580,
+                          paper_bgcolor="#0E1117", font_color="#fff")
+        st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": True})
+    elif stations:
         sdf = pd.DataFrame([{
             "name":       s.get("name", ""),
             "city":       s.get("city", ""),
@@ -536,6 +594,19 @@ elif page == PAGES[6]:
     st.title("Query Performance")
     st.caption("Real MongoDB executionStats — index vs collection scan benchmarks.")
 
+    st.subheader("Optimisation experiment (A baseline, B indexes, C time-series, D materialized view)")
+    perf_csv = os.path.join(os.path.dirname(__file__), "..", "reports", "perf_results.csv")
+    if os.path.exists(perf_csv):
+        pr = pd.read_csv(perf_csv)
+        st.dataframe(pr, use_container_width=True)
+        figp = px.bar(pr, x="query", y="exec_ms", color="config", barmode="group", log_y=True,
+                      labels={"exec_ms": "execution time (ms, log scale)"}, title="Query time by configuration")
+        figp.update_layout(**_chart_layout())
+        st.plotly_chart(figp, use_container_width=True)
+    else:
+        st.info("No results yet. Run: python -m pipelines.experiment")
+    st.divider()
+
     if st.button("Run Performance Benchmarks"):
         with st.spinner("Running explain() benchmarks — this may take a few seconds..."):
             try:
@@ -568,8 +639,64 @@ elif page == PAGES[6]:
             from pipelines.materialize import refresh_all
             with st.spinner("Running $merge pipelines..."):
                 total = refresh_all(db)
-            st.success(f"Refresh complete. analytics_summary now has {total:,} documents.")
+            from pipelines.views import refresh_all_views
+            counts = refresh_all_views(db)
+            st.success(f"Refresh complete. analytics_summary has {total:,} documents; views: {counts}")
         except Exception as e:
             st.error(f"Refresh failed: {e}")
 
+    _footer()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# PAGE 8 — Real Consumption (Hyderabad TSSPDCL, BESCOM)
+# ═════════════════════════════════════════════════════════════════════════════
+
+elif page == PAGES[7]:
+    st.title("Real Consumption")
+    st.caption("Open data: TSSPDCL (Hyderabad EV-charging electricity category) and BESCOM (Bengaluru annual).")
+    src = db["analytics_summary"]
+
+    hyd = df(list(src.aggregate([
+        {"$match": {"source": "TSSPDCL_OpenCity"}},
+        {"$group": {"_id": "$period", "units_kwh": {"$sum": "$units_kwh"},
+                    "services": {"$sum": "$billed_services"}, "locations": {"$sum": 1}}},
+        {"$sort": {"_id": 1}}])))
+    st.subheader("Hyderabad (TSSPDCL): monthly consumption of EV charging connections")
+    if hyd.empty:
+        st.warning("No TSSPDCL data. Run: python -m ingestion.ingest_real --consumption-only")
+    else:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Total units (kWh)", f"{hyd['units_kwh'].sum():,.0f}")
+        m2.metric("Months covered", f"{len(hyd)}")
+        m3.metric("Records", f"{int(hyd['locations'].sum()):,}")
+        fig = px.line(hyd, x="_id", y="units_kwh", markers=True,
+                      labels={"_id": "Month", "units_kwh": "Units (kWh)"}, title="Monthly units consumed")
+        fig.update_traces(line_color=ACCENT)
+        fig.update_layout(**_chart_layout())
+        st.plotly_chart(fig, use_container_width=True)
+        circ = df(list(src.aggregate([
+            {"$match": {"source": "TSSPDCL_OpenCity"}},
+            {"$group": {"_id": "$circle", "units_kwh": {"$sum": "$units_kwh"}}},
+            {"$sort": {"units_kwh": -1}}, {"$limit": 15}])))
+        fig2 = px.bar(circ, x="units_kwh", y="_id", orientation="h",
+                      labels={"_id": "Circle", "units_kwh": "Units (kWh)"}, title="Top circles by units")
+        fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
+        st.plotly_chart(fig2, use_container_width=True)
+
+    st.divider()
+    st.subheader("Bengaluru (BESCOM): annual EV-charging consumption")
+    bes = df(list(src.find({"source": "BESCOM_OpenCity"}, {"_id": 0}).sort("fiscal_year", 1)))
+    if bes.empty:
+        st.warning("No BESCOM data. Run: python -m ingestion.ingest_real --consumption-only")
+    else:
+        long = bes.melt(id_vars="fiscal_year", value_vars=["ht_units_kwh", "lt_units_kwh"],
+                        var_name="tariff", value_name="units_kwh")
+        fig3 = px.bar(long, x="fiscal_year", y="units_kwh", color="tariff", barmode="group",
+                      labels={"fiscal_year": "Fiscal year", "units_kwh": "Units (kWh)"},
+                      title="HT vs LT units by fiscal year")
+        fig3.update_layout(**_chart_layout())
+        st.plotly_chart(fig3, use_container_width=True)
+        st.dataframe(bes.drop(columns=[c for c in ("period_date", "source", "data_grain") if c in bes.columns]),
+                     use_container_width=True)
     _footer()

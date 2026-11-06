@@ -67,10 +67,19 @@ def peak_heatmap(db):
     ]))
 
 
-def station_utilization(db, limit=20):
-    """Dice: top / bottom station utilization."""
+def station_utilization(db, limit=20, cities=None, connector_types=None, weekend=None):
+    """Slice/dice: top station utilization, optionally restricted by cities, connector types
+    and weekend (True / False / None = both)."""
+    match = {"status": "completed"}
+    if cities:
+        match["station_city"] = {"$in": list(cities)}
+    if connector_types:
+        match["connector_type"] = {"$in": list(connector_types)}
+    if weekend is not None:
+        wk = {"$in": [{"$dayOfWeek": "$start_time"}, [1, 7]]}
+        match["$expr"] = wk if weekend else {"$not": [wk]}
     return list(db["charging_sessions"].aggregate([
-        {"$match": {"status": "completed"}},
+        {"$match": match},
         {"$group": {
             "_id": "$station_id",
             "city":       {"$first": "$station_city"},
@@ -150,9 +159,10 @@ def window_7day_avg(db):
     ]))
 
 
-def kpi_overview(db):
-    """Single-doc KPI summary for the overview page."""
-    r = list(db["charging_sessions"].aggregate([
+def kpi_overview(db, start=None, end=None):
+    """Single-doc KPI summary for the overview page. Optional [start, end) date range."""
+    rng = {k: v for k, v in (("$gte", start), ("$lt", end)) if v is not None}
+    r = list(db["charging_sessions"].aggregate(([{"$match": {"start_time": rng}}] if rng else []) + [
         {"$facet": {
             "completed": [
                 {"$match": {"status": "completed"}},
