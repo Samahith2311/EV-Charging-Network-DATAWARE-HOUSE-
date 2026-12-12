@@ -160,38 +160,27 @@ def window_7day_avg(db):
 
 
 def kpi_overview(db, start=None, end=None):
-    """Single-doc KPI summary for the overview page. Optional [start, end) date range."""
+    """Single-doc KPI summary for the overview page. Optional [start, end) date range.
+    One pass with conditional sums (no $facet, which buffers every document per branch):
+    completed-session totals and averages, failed + interrupted count, distinct stations."""
     rng = {k: v for k, v in (("$gte", start), ("$lt", end)) if v is not None}
+    done = {"$eq": ["$status", "completed"]}
     r = list(db["charging_sessions"].aggregate(([{"$match": {"start_time": rng}}] if rng else []) + [
-        {"$facet": {
-            "completed": [
-                {"$match": {"status": "completed"}},
-                {"$group": {
-                    "_id": None,
-                    "total_sessions": {"$sum": 1},
-                    "total_energy_kwh": {"$sum": "$energy_kwh"},
-                    "total_revenue_inr": {"$sum": "$cost_inr"},
-                    "avg_duration_min": {"$avg": "$duration_min"},
-                    "avg_energy_kwh": {"$avg": "$energy_kwh"},
-                }},
-            ],
-            "faults": [
-                {"$match": {"status": {"$in": ["failed","interrupted"]}}},
-                {"$group": {"_id": None, "total_faults": {"$sum": 1}}},
-            ],
-            "stations": [
-                {"$group": {"_id": "$station_id"}},
-                {"$count": "active_stations"},
-            ],
-        }}
+        {"$group": {
+            "_id": None,
+            "total_sessions": {"$sum": {"$cond": [done, 1, 0]}},
+            "total_energy_kwh": {"$sum": {"$cond": [done, "$energy_kwh", 0]}},
+            "total_revenue_inr": {"$sum": {"$cond": [done, "$cost_inr", 0]}},
+            "avg_duration_min": {"$avg": {"$cond": [done, "$duration_min", None]}},   # $avg skips nulls
+            "avg_energy_kwh": {"$avg": {"$cond": [done, "$energy_kwh", None]}},
+            "total_faults": {"$sum": {"$cond": [{"$in": ["$status", ["failed", "interrupted"]]}, 1, 0]}},
+            "stations": {"$addToSet": "$station_id"},
+        }},
+        {"$addFields": {"active_stations": {"$size": "$stations"}}},
+        {"$project": {"_id": 0, "stations": 0}},
     ]))
-    if not r:
-        return {}
-    out = {}
-    for bucket in ("completed", "faults", "stations"):
-        if r[0].get(bucket):
-            out.update(r[0][bucket][0])
-    return out
+    # no completed sessions -> averages are null: leave them out, as before, so callers fall back to 0
+    return {k: v for k, v in r[0].items() if v is not None} if r else {}
 
 
 # ═══ Named OLAP operations ════════════════════════════════════════════════════

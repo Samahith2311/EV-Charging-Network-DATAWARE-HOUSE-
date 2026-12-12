@@ -2,7 +2,7 @@
 EV Charging Network Analytics — Streamlit Dashboard
 Run: streamlit run app/dashboard.py  (from ev-charging-dwh/)
 """
-import os, sys
+import hashlib, os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import streamlit as st
@@ -154,8 +154,10 @@ DEMO_MODE = runtime.as_bool(_setting("DEMO_MODE"), default=False)
 if DEMO_MODE:
     st.set_option("client.showErrorDetails", "type")    # public visitors never see a stack trace
 
+_uri, _db_name = _setting("MONGO_URI", "mongodb://localhost:27017"), _setting("DB_NAME", "ev_charging_dw")
+DB_KEY = hashlib.sha256(f"{_uri}|{_db_name}".encode()).hexdigest()[:16]   # cache namespace; never shown
 try:
-    db = get_db(_setting("MONGO_URI", "mongodb://localhost:27017"), _setting("DB_NAME", "ev_charging_dw"))
+    db = get_db(_uri, _db_name)
     db.command("ping")
 except Exception as e:
     # type only: the message can contain host names; never print the connection string
@@ -173,6 +175,51 @@ def run_write(action, fn):
         return None
     st.cache_data.clear()
     return out
+
+
+# ── Cached reads ──────────────────────────────────────────────────────────────
+# Heavy read-only aggregations run once per CACHE_TTL and are shared by every visitor. The cache key is
+# the function + the database + every filter argument, so each filter combination has its own entry.
+# Writes are never cached; run_write() clears the cache after a successful write.
+CACHE_TTL = 300
+LIVE_TTL = 60          # fault counts and collection checks: they change with the live simulator
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False, max_entries=1000)
+def _read(fn_key, db_key, args, kwargs, _fn, _db):
+    return _fn(_db, *args, **kwargs)
+
+
+@st.cache_data(ttl=LIVE_TTL, show_spinner=False, max_entries=1000)
+def _read_live(fn_key, db_key, args, kwargs, _fn, _db):
+    return _fn(_db, *args, **kwargs)
+
+
+def q(fn, *args, **kwargs):
+    """Cached read (5 min): fn(db, *args, **kwargs)."""
+    return _read(f"{fn.__module__}.{fn.__qualname__}", DB_KEY, args, kwargs, fn, db)
+
+
+def q_live(fn, *args, **kwargs):
+    """Cached read (1 min) for data that moves with the live simulator."""
+    return _read_live(f"{fn.__module__}.{fn.__qualname__}", DB_KEY, args, kwargs, fn, db)
+
+
+def count(d, coll, flt):
+    return d[coll].count_documents(flt)
+
+
+def distinct(d, coll, field):
+    return sorted(v for v in d[coll].distinct(field) if v is not None)
+
+
+def aggregate(d, coll, pipeline):
+    return list(d[coll].aggregate(pipeline))
+
+
+def find(d, coll, flt, proj, sort=None):
+    cur = d[coll].find(flt, proj)
+    return list(cur.sort(*sort) if sort else cur)
 
 
 def flash(msg=None):
@@ -203,7 +250,7 @@ with st.sidebar:
                 unsafe_allow_html=True)
     page = st.radio("Navigate", PAGES, label_visibility="collapsed")
     st.divider()
-    _open = db["charger_faults"].count_documents({"resolved": False})     # the signature: one status lamp
+    _open = q_live(count, "charger_faults", {"resolved": False})     # the signature: one status lamp
     st.markdown(f'<div class="lamp-row"><span class="lamp{" bad" if _open else ""}"></span>'
                 f'{"No open faults" if not _open else f"{_open} open fault" + ("s" if _open != 1 else "")}</div>',
                 unsafe_allow_html=True)
@@ -238,7 +285,7 @@ def guard(*collections):
     """Page guard: when a collection the page needs is missing or empty, show one helpful line and stop
     the page (no crash, no stack trace). Needs only the read role."""
     for name in collections:
-        state = runtime.collection_state(db, name)
+        state = q_live(runtime.collection_state, name)
         if state != "ok":
             st.info(f"No data for this page yet: the `{name}` collection is {state} in this database. "
                     "Load the data first (README, 'Run'; for Atlas see docs/deploy.md).")
@@ -260,7 +307,7 @@ if page == PAGES[0]:
     if len(rng) != 2:
         st.info("Pick an end date to apply the range.")
         st.stop()
-    kpi = olap.kpi_overview(db, datetime.combine(rng[0], dtime.min),
+    kpi = q(olap.kpi_overview, datetime.combine(rng[0], dtime.min),
                             datetime.combine(rng[1] + timedelta(days=1), dtime.min))
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Sessions",   f"{kpi.get('total_sessions', 0):,}")
@@ -269,7 +316,7 @@ if page == PAGES[0]:
     c4.metric("Stations with sessions", f"{kpi.get('active_stations', 0):,}")
 
     c5, c6, c7, c8 = st.columns(4)
-    c8.metric("Open faults", f"{db['charger_faults'].count_documents({'resolved': False}):,}")
+    c8.metric("Open faults", f"{q_live(count, 'charger_faults', {'resolved': False}):,}")
     c5.metric("Failed or interrupted sessions", f"{kpi.get('total_faults', 0):,}")
     c6.metric("Avg duration (min)",  f"{kpi.get('avg_duration_min', 0):.1f}")
     c7.metric("Avg energy per session (kWh)", f"{kpi.get('avg_energy_kwh', 0):.2f}")
@@ -277,14 +324,14 @@ if page == PAGES[0]:
     st.divider()
     st.subheader("Imported data")
     rc1, rc2, rc3, rc4 = st.columns(4)
-    rc1.metric("BEE stations (real)",        f"{db['stations'].count_documents({'source':'BEE_2024'}):,}")
-    rc2.metric("Hyderabad monthly records",  f"{db['analytics_summary'].count_documents({'source':'TSSPDCL_OpenCity'}):,}")
-    rc3.metric("BESCOM annual records",      f"{db['analytics_summary'].count_documents({'source': {'$regex': '^BESCOM'}}):,}")
-    rc4.metric("Synthetic stations",         f"{db['stations'].count_documents({'source':'synthetic'}):,}")
+    rc1.metric("BEE stations (real)",        f"{q(count, 'stations', {'source': 'BEE_2024'}):,}")
+    rc2.metric("Hyderabad monthly records",  f"{q(count, 'analytics_summary', {'source': 'TSSPDCL_OpenCity'}):,}")
+    rc3.metric("BESCOM annual records",      f"{q(count, 'analytics_summary', {'source': {'$regex': '^BESCOM'}}):,}")
+    rc4.metric("Synthetic stations",         f"{q(count, 'stations', {'source': 'synthetic'}):,}")
 
     st.divider()
     st.subheader("Sessions by city")
-    city_df = df(olap.city_rollup(db))
+    city_df = df(q(olap.city_rollup))
     if not city_df.empty:
         city_df.rename(columns={"_id": "city"}, inplace=True)
         fig = px.bar(city_df, x="city", y="sessions",
@@ -319,7 +366,7 @@ elif page == PAGES[1]:
         m = None if month == "All" else month
         dd = None if day in (None, "All") else day
         level = "month" if m is None else "day" if dd is None else "hour"
-        rows = df(olap.drill_down(db, year, m, dd))
+        rows = df(q(olap.drill_down, year, m, dd))
         if not rows.empty:
             rows["period"] = pd.to_datetime(rows["_id"])
             fig = px.bar(rows, x="period", y="sessions",
@@ -332,7 +379,7 @@ elif page == PAGES[1]:
             st.info("No sessions in this period.")
 
     with tab1:
-        data = df(olap.sessions_by_hour(db))
+        data = df(q(olap.sessions_by_hour))
         if not data.empty:
             data["hour"] = data["_id"].apply(lambda x: x["hour"])
             fig = px.bar(data, x="hour", y="sessions",
@@ -346,7 +393,7 @@ elif page == PAGES[1]:
             st.info("No hourly data available.")
 
     with tab2:
-        data = df(olap.sessions_by_day(db))
+        data = df(q(olap.sessions_by_day))
         if not data.empty:
             data["date"] = pd.to_datetime(data["_id"])
             data = data.sort_values("date")
@@ -366,7 +413,7 @@ elif page == PAGES[1]:
             st.info("No daily data available.")
 
     with tab3:
-        data = df(olap.sessions_by_month(db))
+        data = df(q(olap.sessions_by_month))
         if not data.empty:
             data["month"] = data["_id"].apply(lambda x: f"{x['year']}-{x['month']:02d}")
             fig = px.bar(data.sort_values("month"), x="month",
@@ -379,7 +426,7 @@ elif page == PAGES[1]:
             st.info("No monthly data available.")
 
     with tab4:
-        data = df(olap.window_7day_avg(db))
+        data = df(q(olap.window_7day_avg))
         if not data.empty:
             data["date"] = pd.to_datetime(data["_id"])
             fig = go.Figure()
@@ -407,7 +454,7 @@ elif page == PAGES[2]:
     st.title("Peak load")
     st.caption("Sessions and energy by weekday and hour")
     guard("charging_sessions")
-    data = df(olap.peak_heatmap(db))
+    data = df(q(olap.peak_heatmap))
     if not data.empty:
         data["weekday"] = data["_id"].apply(lambda x: x["weekday"])
         data["hour"]    = data["_id"].apply(lambda x: x["hour"])
@@ -448,10 +495,10 @@ elif page == PAGES[3]:
     guard("charging_sessions")
     limit = st.slider("Number of stations to show", 5, 50, 20)
     f1, f2, f3 = st.columns(3)
-    sel_cities = f1.multiselect("City (slice/dice)", sorted(db["charging_sessions"].distinct("station_city")))
-    sel_types = f2.multiselect("Connector type", sorted(db["charging_sessions"].distinct("connector_type")))
+    sel_cities = f1.multiselect("City (slice/dice)", q(distinct, "charging_sessions", "station_city"))
+    sel_types = f2.multiselect("Connector type", q(distinct, "charging_sessions", "connector_type"))
     wk = f3.radio("Days", ["All", "Weekend", "Weekday"], horizontal=True)
-    data = df(olap.station_utilization(db, limit=limit, cities=sel_cities, connector_types=sel_types,
+    data = df(q(olap.station_utilization, limit=limit, cities=sel_cities, connector_types=sel_types,
                                        weekend={"All": None, "Weekend": True, "Weekday": False}[wk]))
 
     if not data.empty:
@@ -477,7 +524,7 @@ elif page == PAGES[3]:
 
     st.divider()
     st.subheader("Connector type breakdown")
-    cdata = df(olap.connector_type_breakdown(db))
+    cdata = df(q(olap.connector_type_breakdown))
     if not cdata.empty:
         cdata.rename(columns={"_id": "type"}, inplace=True)
         cdata = cdata.sort_values("sessions")
@@ -507,15 +554,15 @@ elif page == PAGES[4]:
     ])
     colour_by = st.radio("Colour stations by", ["Status", "Utilization (synthetic stations)"], horizontal=True)
     util_mode = colour_by.startswith("Util")
-    stations = [] if util_mode else spatial.all_stations_geo(
-        db, state=None if state_filter == "All" else state_filter)
+    stations = [] if util_mode else q(spatial.all_stations_geo,
+                                      state=None if state_filter == "All" else state_filter)
 
     if util_mode:
-        util = df(olap.station_utilization_pct(db)).rename(columns={"_id": "station_id"})
+        util = df(q(olap.station_utilization_pct)).rename(columns={"_id": "station_id"})
         locs = {} if util.empty else {
-            s["_id"]: s for s in db["stations"].find({"_id": {"$in": list(util["station_id"])},
+            s["_id"]: s for s in q(find, "stations", {"_id": {"$in": list(util["station_id"])},
                                                       "location.coordinates": {"$size": 2}},
-                                                     {"name": 1, "location": 1})}
+                                   {"name": 1, "location": 1})}
         if locs:                             # keep only stations that still exist and have coordinates
             util = util[util["station_id"].isin(locs)].copy()
     if util_mode and not locs:
@@ -623,7 +670,7 @@ elif page == PAGES[5]:
     col1, col2 = st.columns([2, 1])
 
     with col1:
-        open_f = df(fault_detection.open_faults(db, limit=200))
+        open_f = df(q_live(fault_detection.open_faults, limit=200))
         if not open_f.empty:
             open_f["detected_at"] = pd.to_datetime(open_f["detected_at"])
             st.subheader(f"Open faults: {len(open_f)}")
@@ -635,7 +682,7 @@ elif page == PAGES[5]:
             st.success("All systems operational — no open faults.")
 
     with col2:
-        summary = df(fault_detection.fault_summary(db))
+        summary = df(q_live(fault_detection.fault_summary))
         if not summary.empty:
             summary["city"]     = summary["_id"].apply(lambda x: x.get("city", "Unknown"))
             summary["type"]     = summary["_id"].apply(lambda x: x.get("fault_type", "Unknown"))
@@ -676,7 +723,7 @@ elif page == PAGES[6]:
 
     st.subheader("Optimisation experiment (A baseline, B indexes, C time-series, D materialized view)")
     perf_csv = os.path.join(os.path.dirname(__file__), "..", "report", "results", "perf_results.csv")
-    ts_ok = timeseries_available(db)
+    ts_ok = q(timeseries_available)
     if os.path.exists(perf_csv):
         pr = pd.read_csv(perf_csv)
         st.caption("Measured by scripts/run_experiment.py on the development machine (local MongoDB).")
@@ -746,13 +793,11 @@ elif page == PAGES[7]:
     st.title("Real consumption")
     st.caption("Open data: TSSPDCL (Hyderabad EV-charging electricity category) and BESCOM (Bengaluru annual)")
     guard("analytics_summary")
-    src = db["analytics_summary"]
-
-    hyd = df(list(src.aggregate([
+    hyd = df(q(aggregate, "analytics_summary", [
         {"$match": {"source": "TSSPDCL_OpenCity"}},
         {"$group": {"_id": "$period", "units_kwh": {"$sum": "$units_kwh"},
                     "services": {"$sum": "$billed_services"}, "locations": {"$sum": 1}}},
-        {"$sort": {"_id": 1}}])))
+        {"$sort": {"_id": 1}}]))
     st.subheader("Hyderabad (TSSPDCL): monthly consumption of EV charging connections")
     if hyd.empty:
         st.warning("No TSSPDCL data. Run: python -m ingestion.ingest_real --consumption-only")
@@ -766,10 +811,10 @@ elif page == PAGES[7]:
         fig.update_traces(line_color=ACCENT)
         fig.update_layout(**_chart_layout())
         _plot(fig, use_container_width=True)
-        circ = df(list(src.aggregate([
+        circ = df(q(aggregate, "analytics_summary", [
             {"$match": {"source": "TSSPDCL_OpenCity"}},
             {"$group": {"_id": "$circle", "units_kwh": {"$sum": "$units_kwh"}}},
-            {"$sort": {"units_kwh": -1}}, {"$limit": 15}])))
+            {"$sort": {"units_kwh": -1}}, {"$limit": 15}]))
         fig2 = px.bar(circ, x="units_kwh", y="_id", orientation="h",
                       labels={"_id": "Circle", "units_kwh": "Units (kWh)"}, title="Top circles by units")
         fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
@@ -777,7 +822,7 @@ elif page == PAGES[7]:
 
     st.divider()
     st.subheader("Bengaluru (BESCOM): annual EV-charging consumption")
-    bes = df(list(src.find({"source": {"$regex": "^BESCOM"}}, {"_id": 0}).sort("fiscal_year", 1)))
+    bes = df(q(find, "analytics_summary", {"source": {"$regex": "^BESCOM"}}, {"_id": 0}, ("fiscal_year", 1)))
     if bes.empty or not {"fiscal_year", "ht_units_kwh", "lt_units_kwh"} <= set(bes.columns):
         st.warning("No BESCOM data. Run: python -m ingestion.ingest_real --consumption-only")
     else:
@@ -848,7 +893,7 @@ elif page == PAGES[9]:
             "the station's sessions; a repeated fault = 3+ failures on a connector within 24 h.\n"
             "- **Recommendation**: reliability < 50 -> repair first; over-used and reliability >= 80 -> add "
             "chargers; over-used and reliability < 80 -> fix reliability, then add; under-used -> promote or relocate.")
-    cap = df(olap.capacity_planning(db))
+    cap = df(q(olap.capacity_planning))
     if cap.empty:
         st.warning("No station data. Run the data generator first.")
     else:
@@ -894,7 +939,7 @@ elif page == PAGES[10]:
     guard("charging_sessions")
     st.warning("The charging sessions are synthetic. This page demonstrates the method; it does not predict "
                "real demand.")
-    wide = fc.daily_energy_by_city(db)
+    wide = q(fc.daily_energy_by_city)
     if wide.empty:
         st.info("No session data.")
         st.stop()
@@ -930,7 +975,7 @@ elif page == PAGES[10]:
                "hours (and <= 0.7x) -> -10%; otherwise no change.")
     elast = st.slider("Assumed price elasticity of demand", -1.5, 0.0, fc.DEFAULT_ELASTICITY, 0.1,
                       help="Assumption, not measured. -0.5 means a +10% price lowers demand by 5%.")
-    hourly, days = fc.hourly_profile(db, None if choice == "All cities" else choice)
+    hourly, days = q(fc.hourly_profile, None if choice == "All cities" else choice)
     pt = fc.pricing_table(hourly, days, elast)
     st.dataframe(pt.rename(columns={"est_revenue_change_per_day": "ESTIMATED revenue change / day (INR)"}),
                  use_container_width=True)

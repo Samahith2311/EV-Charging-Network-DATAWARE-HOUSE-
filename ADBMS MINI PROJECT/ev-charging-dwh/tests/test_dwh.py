@@ -768,3 +768,31 @@ def test_performance_page_hides_config_c_when_missing(db, monkeypatch):
     assert "C" not in set(at.dataframe[0].value["config"])
     _button(at, "Run performance benchmarks").click().run()              # read-only: allowed in demo mode
     assert not at.exception
+
+
+# ── Overview KPIs (single pass) ─────────────────────────────────────────────
+
+def test_kpi_overview_totals_and_range(cube_db):
+    sid, cid = add_station(cube_db, "C", 73.9, 18.6)
+    session(cube_db, sid, cid, datetime(2024, 1, 5, 12), "failed", fire_rule=False)
+    k = olap.kpi_overview(cube_db)
+    assert k["total_sessions"] == 4 and k["total_energy_kwh"] == 360 and k["total_faults"] == 1
+    assert k["active_stations"] == 3 and k["avg_energy_kwh"] == 90 and k["avg_duration_min"] == 30
+    assert k["total_revenue_inr"] == sum(d["cost_inr"] for d in cube_db.charging_sessions.find({"status": "completed"}))
+    jan = olap.kpi_overview(cube_db, datetime(2024, 1, 1), datetime(2024, 2, 1))
+    assert jan["total_sessions"] == 2 and jan["total_faults"] == 1 and jan["active_stations"] == 2
+    none = olap.kpi_overview(cube_db, datetime(2030, 1, 1), datetime(2031, 1, 1))
+    assert none == {}
+    only_failed = olap.kpi_overview(cube_db, datetime(2024, 1, 5), datetime(2024, 1, 6))
+    assert only_failed["total_sessions"] == 0 and "avg_duration_min" not in only_failed
+
+
+def test_cached_overview_follows_the_date_filter(cube_db, monkeypatch):
+    from datetime import date
+    at = _app(cube_db, monkeypatch, demo=True)
+    sessions = lambda: next(m.value for m in at.metric if m.label == "Sessions")
+    assert sessions() == "4"
+    at.date_input[0].set_value((date(2024, 1, 1), date(2024, 1, 31))).run()
+    assert sessions() == "2"                                                # new filter -> new cache entry
+    at.date_input[0].set_value((date(2022, 1, 1), date(2024, 12, 31))).run()
+    assert sessions() == "4"
