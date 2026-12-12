@@ -856,3 +856,9 @@ def test_streamlit_config_uses_the_palette():
     for key, val in (("base", "light"), ("primaryColor", t.EMERALD), ("backgroundColor", t.OAT),
                      ("secondaryBackgroundColor", t.CARD), ("textColor", t.TEXT)):
         assert f'{key} = "{val}"' in cfg, key
+
+
+def test_forecast_page_has_quiet_simulated_caption(cube_db, monkeypatch):
+    at = _goto(_app(cube_db, monkeypatch, demo=True), "Forecast")
+    assert any(c.value == "Based on simulated charging sessions." for c in at.caption)
+    assert not any("synthetic" in w.value.lower() for w in at.warning)

@@ -947,9 +947,8 @@ elif page == PAGES[9]:
 
 elif page == PAGES[10]:
     st.title("Forecast and pricing")
+    st.caption("Based on simulated charging sessions.")
     guard("charging_sessions")
-    st.warning("The charging sessions are synthetic. This page demonstrates the method; it does not predict "
-               "real demand.")
     wide = q(fc.daily_energy_by_city)
     if wide.empty:
         st.info("No session data.")
