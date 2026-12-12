@@ -1,6 +1,6 @@
 # Deploy: MongoDB Atlas (free tier) + Streamlit Community Cloud
 
-**Live demo:** _<add the Streamlit Cloud URL here after deploying>_
+**Live demo:** https://ev-charging-dataware-1.streamlit.app/
 
 This guide prepares a deployment. The Atlas and Streamlit Cloud steps below have **not** been run (they need
 your accounts). What was run and verified locally:

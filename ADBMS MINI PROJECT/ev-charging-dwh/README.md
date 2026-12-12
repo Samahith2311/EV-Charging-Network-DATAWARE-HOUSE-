@@ -1,7 +1,7 @@
 # EV Charging Network Analytics: ADBMS Data Warehouse (MongoDB)
 
 A data warehouse for EV charging sessions in India, built on **MongoDB 8 + PyMongo + Streamlit + Plotly**.
-**Live demo:** _<add the Streamlit Cloud URL here after deploying>_ (read-only demo mode)
+**Live demo:** https://ev-charging-dataware-1.streamlit.app/ (read-only demo mode)
 
 It covers star/galaxy modelling, OLAP (roll-up, drill-down, slice, dice, pivot, cube), time-series
 analysis, an active database layer (triggers, functions, procedures), temporal (SCD Type 2) and spatial
