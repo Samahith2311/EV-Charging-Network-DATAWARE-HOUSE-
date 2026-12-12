@@ -1,6 +1,8 @@
 # EV Charging Network Analytics: ADBMS Data Warehouse (MongoDB)
 
 A data warehouse for EV charging sessions in India, built on **MongoDB 8 + PyMongo + Streamlit + Plotly**.
+**Live demo:** _<add the Streamlit Cloud URL here after deploying>_ (read-only demo mode)
+
 It covers star/galaxy modelling, OLAP (roll-up, drill-down, slice, dice, pivot, cube), time-series
 analysis, an active database layer (triggers, functions, procedures), temporal (SCD Type 2) and spatial
 data, indexing, materialized views, partitioning and measured query optimisation.
@@ -73,7 +75,7 @@ From the final run (`report/results/`; timings are noisy single-machine numbers)
 - Materialized views were 12x to 84x faster than the unindexed baseline in the last run (27x, 12.7x, 84.1x).
   Indexes helped the one-month range query most (11.7x); the time-series collection helped only time-range
   queries (a 1-day range examines 3.2% of buckets) and was slower on full-history scans.
-- 41 automated tests pass (`python -m pytest tests -q`). The Change Stream trigger was run live on a local
+- 60 automated tests pass (`python -m pytest tests -q`). The Change Stream trigger was run live on a local
   single-node replica set.
 - Extras: Live Monitor (simulator), Capacity Planning, Forecast + pricing suggestion, resumable BEE ingestion,
   Atlas export/import: see `docs/deploy.md`.
@@ -109,7 +111,22 @@ Rebuild only the sessions (keeps the real stations): `python -m data_generator.g
 Rejected rows are logged to `report/results/load_rejects.log`.
 
 Live traffic for the Live Monitor page: `python scripts/simulate_live.py --rate 0.5 --duration 120` (then `--cleanup`).
-Deployment (Atlas + Streamlit Cloud): [docs/deploy.md](docs/deploy.md).
+
+## Public deployment (Atlas + Streamlit Cloud)
+Full guide: [docs/deploy.md](docs/deploy.md). In short:
+- **Main file path** on Streamlit Cloud: `ADBMS MINI PROJECT/ev-charging-dwh/app/dashboard.py`
+  (dependencies: `app/requirements.txt`; theme: `.streamlit/config.toml` at the repository root).
+- **DEMO_MODE**: set `DEMO_MODE = true` in the Streamlit secrets (read from `st.secrets`, then the
+  environment; off by default locally). The dashboard then never writes: "Run fault detection scan" and
+  "Refresh analytics_summary" are disabled and the sidebar says "Demo mode: read-only".
+- **Read-only database user**: the app's `MONGO_URI` uses an Atlas user with only the `read` role on
+  `ev_charging_dw`; a separate `readWrite` user is used only from your machine for the import. With a read-only
+  user and DEMO_MODE off, write buttons show a clear "read-only" message instead of an error.
+- **Time-series fallback**: if the cluster refuses the time-series collection (Atlas free tier),
+  `python -m pipelines.views` skips it with one log line, and the Performance page shows config C as
+  "not available on this cluster". Nothing else depends on it.
+- Startup needs no replica set, Change Streams or write access; a page whose collection is missing or empty
+  shows a message instead of an error. Heavy queries are cached for 5 minutes.
 
 Viva demo of the trigger: `python scripts/demo_trigger.py` (then `--cleanup`).
 For the real Change Stream, convert MongoDB to a single-node replica set:
