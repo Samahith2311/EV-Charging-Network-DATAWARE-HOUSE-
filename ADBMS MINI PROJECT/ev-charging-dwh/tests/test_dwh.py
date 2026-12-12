@@ -686,3 +686,85 @@ def test_read_only_user_gets_message_not_traceback(db, monkeypatch):
     _button(at, "Run fault detection scan").click().run()
     assert not at.exception
     assert any("read-only" in e.value for e in at.error)
+
+
+PAGES = ["Overview", "Time analytics", "Peak load", "Station utilization", "Geospatial map", "Fault monitoring",
+         "Performance", "Real consumption", "Live monitor", "Capacity planning", "Forecast"]
+
+
+def test_every_page_loads_on_empty_database_in_demo_mode(db, monkeypatch):
+    """Reachable database, collections empty: every page shows a message instead of crashing."""
+    at = _app(db, monkeypatch, demo=True)
+    assert not at.exception
+    for page in PAGES:
+        _goto(at, page)
+
+
+def test_page_guard_explains_missing_collection(db, monkeypatch):
+    db.drop_collection("charging_sessions")
+    at = _goto(_app(db, monkeypatch, demo=True), "Time analytics")
+    assert any("`charging_sessions` collection is missing" in i.value for i in at.info)
+    _goto(at, "Capacity planning")
+    assert any("`charging_sessions` collection is missing" in i.value for i in at.info)
+
+
+def test_geospatial_utilization_mode_without_sessions(db, monkeypatch):
+    add_station(db, "A", 73.85, 18.52)
+    at = _goto(_app(db, monkeypatch, demo=True), "Geospatial map")
+    next(r for r in at.radio if r.label == "Colour stations by").set_value("Utilization (synthetic stations)").run()
+    assert not at.exception
+    assert any("no utilization to map" in i.value for i in at.info)
+
+
+# ── Atlas free tier: time-series collection refused ─────────────────────────
+
+class _RefusingDB:
+    """Stands in for a cluster that refuses $out to a time-series collection."""
+    name = "refusing"
+
+    def __getitem__(self, coll):
+        return self
+
+    def aggregate(self, *a, **k):
+        from pymongo.errors import OperationFailure
+        raise OperationFailure("$out with 'timeseries' is not allowed on this tier", code=8000,
+                               details={"codeName": "AtlasError"})
+
+
+def test_timeseries_refusal_is_skipped_with_one_message(caplog):
+    from pipelines import views
+    with caplog.at_level("WARNING", logger="pipelines.views"):
+        assert views.build_timeseries_collection(_RefusingDB()) is None
+    assert len(caplog.records) == 1
+    assert "charging_sessions_ts skipped" in caplog.text and "AtlasError" in caplog.text
+
+
+def test_timeseries_build_and_detection(cube_db):
+    from pipelines import views
+    assert views.timeseries_available(cube_db) is False
+    assert views.build_timeseries_collection(cube_db) == 4
+    assert views.timeseries_available(cube_db) is True
+
+
+def test_performance_reports_config_c_unavailable_without_error(cube_db):
+    from pipelines import performance as perf
+    res = {r["query"]: r for r in perf.run_all(cube_db)}
+    c = next(r for q, r in res.items() if "config C" in q)
+    assert c == {"query": c["query"], "unavailable": "Config C (time-series collection): not available on this cluster."}
+    rng = next(r for q, r in res.items() if q.startswith("start_time range"))
+    assert rng["without_index"]["winning_plan"] == "COLLSCAN"          # explain works (real numbers, no N/A)
+
+
+def test_performance_config_c_measured_when_available(cube_db):
+    from pipelines import performance as perf, views
+    views.build_timeseries_collection(cube_db)
+    c = perf.compare_timeseries_range(cube_db)
+    assert "unavailable" not in c and c["timeseries_C"]["time_ms"] is not None
+
+
+def test_performance_page_hides_config_c_when_missing(db, monkeypatch):
+    at = _goto(_app(db, monkeypatch, demo=True), "Performance")
+    assert any("Config C (time-series collection): not available on this cluster" in i.value for i in at.info)
+    assert "C" not in set(at.dataframe[0].value["config"])
+    _button(at, "Run performance benchmarks").click().run()              # read-only: allowed in demo mode
+    assert not at.exception

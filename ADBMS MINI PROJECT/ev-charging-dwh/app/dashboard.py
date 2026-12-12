@@ -18,6 +18,7 @@ from dotenv import load_dotenv
 from pipelines import olap, spatial, fault_detection, performance as perf
 from services import live_sim, runtime
 from pipelines import forecast as fc
+from pipelines.views import timeseries_available, NOT_AVAILABLE
 
 load_dotenv()
 
@@ -233,6 +234,17 @@ def _footer():
     </div>
     """, unsafe_allow_html=True)
 
+def guard(*collections):
+    """Page guard: when a collection the page needs is missing or empty, show one helpful line and stop
+    the page (no crash, no stack trace). Needs only the read role."""
+    for name in collections:
+        state = runtime.collection_state(db, name)
+        if state != "ok":
+            st.info(f"No data for this page yet: the `{name}` collection is {state} in this database. "
+                    "Load the data first (README, 'Run'; for Atlas see docs/deploy.md).")
+            _footer()
+            st.stop()
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # PAGE 1 — Overview
@@ -241,6 +253,7 @@ def _footer():
 if page == PAGES[0]:
     st.title("Overview")
     st.caption("Network totals from the data warehouse")
+    guard("charging_sessions")
 
     rng = st.date_input("Date range", value=(date(2022, 1, 1), date(2024, 12, 31)),
                         min_value=date(2022, 1, 1), max_value=date(2024, 12, 31))
@@ -292,6 +305,7 @@ if page == PAGES[0]:
 elif page == PAGES[1]:
     st.title("Time analytics")
     st.caption("Charging session patterns over time")
+    guard("charging_sessions")
     tab1, tab2, tab3, tab4, tab5 = st.tabs(["Hourly", "Daily", "Monthly", "7-day rolling", "Drill-down"])
 
     with tab5:
@@ -392,6 +406,7 @@ elif page == PAGES[1]:
 elif page == PAGES[2]:
     st.title("Peak load")
     st.caption("Sessions and energy by weekday and hour")
+    guard("charging_sessions")
     data = df(olap.peak_heatmap(db))
     if not data.empty:
         data["weekday"] = data["_id"].apply(lambda x: x["weekday"])
@@ -430,6 +445,7 @@ elif page == PAGES[2]:
 elif page == PAGES[3]:
     st.title("Station utilization")
     st.caption("Top performing stations by sessions and revenue")
+    guard("charging_sessions")
     limit = st.slider("Number of stations to show", 5, 50, 20)
     f1, f2, f3 = st.columns(3)
     sel_cities = f1.multiselect("City (slice/dice)", sorted(db["charging_sessions"].distinct("station_city")))
@@ -482,6 +498,7 @@ elif page == PAGES[3]:
 elif page == PAGES[4]:
     st.title("Geospatial map")
     st.caption("Real BEE India charging station locations.; scroll or use +/- to zoom.")
+    guard("stations")
 
     state_filter = st.selectbox("Filter by state", ["All"] + [
         "Karnataka", "Telangana", "Maharashtra", "Delhi",
@@ -495,11 +512,18 @@ elif page == PAGES[4]:
 
     if util_mode:
         util = df(olap.station_utilization_pct(db)).rename(columns={"_id": "station_id"})
-        locs = {s["_id"]: s for s in db["stations"].find({"_id": {"$in": list(util["station_id"])}},
-                                                          {"name": 1, "location": 1})}
+        locs = {} if util.empty else {
+            s["_id"]: s for s in db["stations"].find({"_id": {"$in": list(util["station_id"])},
+                                                      "location.coordinates": {"$size": 2}},
+                                                     {"name": 1, "location": 1})}
+        if locs:                             # keep only stations that still exist and have coordinates
+            util = util[util["station_id"].isin(locs)].copy()
+    if util_mode and not locs:
+        st.info("No charging sessions with station locations yet, so there is no utilization to map.")
+    elif util_mode:
         util["lat"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][1])
         util["lon"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][0])
-        util["name"] = util["station_id"].map(lambda i: locs[i]["name"])
+        util["name"] = util["station_id"].map(lambda i: locs[i].get("name", ""))
         fig = px.scatter_mapbox(util, lat="lat", lon="lon", color="utilization_pct", range_color=(0, 100),
                                 hover_name="name", hover_data={"city": True, "sessions": True, "class": True,
                                                                "lat": False, "lon": False},
@@ -562,10 +586,17 @@ elif page == PAGES[4]:
         if not (-90 <= lat_in <= 90 and -180 <= lon_in <= 180):
             st.error("Invalid coordinates. Latitude must be -90 to 90, longitude -180 to 180.")
         else:
-            with st.spinner("Searching..."):
-                results = spatial.nearest_available_stations(
-                    db, lon_in, lat_in, radius_km=radius)
-            if results:
+            try:
+                with st.spinner("Searching..."):
+                    results = spatial.nearest_available_stations(
+                        db, lon_in, lat_in, radius_km=radius)
+            except Exception as e:          # e.g. the 2dsphere index is missing on this cluster
+                results = None
+                st.error(f"Search unavailable on this database ({type(e).__name__}). "
+                         "It needs the 2dsphere index on stations.location (python -m db.schema).")
+            if results is None:
+                pass
+            elif results:
                 rdf = pd.DataFrame([{
                     "Station name": r.get("name", ""),
                     "City":         r.get("city", ""),
@@ -645,8 +676,13 @@ elif page == PAGES[6]:
 
     st.subheader("Optimisation experiment (A baseline, B indexes, C time-series, D materialized view)")
     perf_csv = os.path.join(os.path.dirname(__file__), "..", "report", "results", "perf_results.csv")
+    ts_ok = timeseries_available(db)
     if os.path.exists(perf_csv):
         pr = pd.read_csv(perf_csv)
+        st.caption("Measured by scripts/run_experiment.py on the development machine (local MongoDB).")
+        if not ts_ok:                       # e.g. Atlas free tier: no time-series collection here
+            pr = pr[pr["config"] != "C"]
+            st.info(f"Config C (time-series collection): {NOT_AVAILABLE}.")
         st.dataframe(pr, use_container_width=True)
         figp = px.bar(pr, x="query", y="exec_ms", color="config", barmode="group", log_y=True,
                       color_discrete_map={"A": MUTED, "B": NEUTRAL, "C": PALE, "D": ACCENT, "V": MAPDARK},
@@ -664,6 +700,10 @@ elif page == PAGES[6]:
                 results = perf.run_all(db)
                 for r in results:
                     st.subheader(r["query"])
+                    if "unavailable" in r:          # refused or missing on this cluster (e.g. config C)
+                        st.info(r["unavailable"].capitalize())
+                        st.divider()
+                        continue
                     keys = [k for k in r if k != "query"]
                     cols = st.columns(len(keys))
                     for col, key in zip(cols, keys):
@@ -678,7 +718,7 @@ elif page == PAGES[6]:
                     st.divider()
                 st.success("Benchmarks complete.")
             except Exception as e:
-                st.error(f"Benchmark failed: {e}")
+                st.error(f"Benchmark failed ({type(e).__name__}).")
     else:
         st.info("Click **Run performance benchmarks** to execute real MongoDB explain() queries.")
 
@@ -705,6 +745,7 @@ elif page == PAGES[6]:
 elif page == PAGES[7]:
     st.title("Real consumption")
     st.caption("Open data: TSSPDCL (Hyderabad EV-charging electricity category) and BESCOM (Bengaluru annual)")
+    guard("analytics_summary")
     src = db["analytics_summary"]
 
     hyd = df(list(src.aggregate([
@@ -737,7 +778,7 @@ elif page == PAGES[7]:
     st.divider()
     st.subheader("Bengaluru (BESCOM): annual EV-charging consumption")
     bes = df(list(src.find({"source": {"$regex": "^BESCOM"}}, {"_id": 0}).sort("fiscal_year", 1)))
-    if bes.empty:
+    if bes.empty or not {"fiscal_year", "ht_units_kwh", "lt_units_kwh"} <= set(bes.columns):
         st.warning("No BESCOM data. Run: python -m ingestion.ingest_real --consumption-only")
     else:
         long = bes.melt(id_vars="fiscal_year", value_vars=["ht_units_kwh", "lt_units_kwh"],
@@ -798,6 +839,7 @@ elif page == PAGES[8]:
 elif page == PAGES[9]:
     st.title("Capacity planning")
     st.caption("Where to add chargers: over-used, reliable stations are candidates. Synthetic data.")
+    guard("charging_sessions", "stations")
     with st.expander("Formulas used"):
         st.markdown(
             "- **Utilization %** = station completed sessions / completed sessions of the busiest station in the "
@@ -849,6 +891,7 @@ elif page == PAGES[9]:
 
 elif page == PAGES[10]:
     st.title("Forecast and pricing")
+    guard("charging_sessions")
     st.warning("The charging sessions are synthetic. This page demonstrates the method; it does not predict "
                "real demand.")
     wide = fc.daily_energy_by_city(db)

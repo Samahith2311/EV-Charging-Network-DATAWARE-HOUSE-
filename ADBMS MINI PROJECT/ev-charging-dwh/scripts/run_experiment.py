@@ -25,7 +25,8 @@ from pymongo import MongoClient, ASCENDING
 from dotenv import load_dotenv
 import pandas as pd
 import plotly.express as px
-from pipelines.views import refresh_all_views, build_timeseries_collection, build_on_demand_view
+from pipelines.views import (refresh_all_views, build_timeseries_collection, build_on_demand_view,
+                            timeseries_available, NOT_AVAILABLE)
 
 load_dotenv()
 RUNS = 5
@@ -126,11 +127,11 @@ def measure(db, coll, pipeline):
 
 def run(db):
     refresh_all_views(db)
-    build_timeseries_collection(db)
+    ts_ok = build_timeseries_collection(db) is not None     # None: refused here (e.g. Atlas free tier), skip C
     db[BASE].drop()
     db["charging_sessions"].aggregate([{"$match": {}}, {"$out": BASE}])      # index-free copy
     rows = []
-    for config in "ABCD":
+    for config in ("ABCD" if ts_ok else "ABD"):
         if config == "B":
             for keys in B_INDEXES:
                 db[BASE].create_index(keys)
@@ -174,9 +175,12 @@ def main():
                  title="Query time by configuration (A baseline, B indexes, C time-series, D materialized view)")
     fig.write_image(f"{OUT}/perf_results.png", width=1100, height=550)
     print(df.to_string(index=False))
-    pr = pruning_evidence(db)
-    pr.to_csv(f"{OUT}/pruning_evidence.csv", index=False)
-    print("\nTime-range pruning on charging_sessions_ts:\n" + pr.to_string(index=False))
+    if timeseries_available(db):
+        pr = pruning_evidence(db)
+        pr.to_csv(f"{OUT}/pruning_evidence.csv", index=False)
+        print("\nTime-range pruning on charging_sessions_ts:\n" + pr.to_string(index=False))
+    else:
+        print(f"\nConfig C and the pruning evidence skipped: time-series collection {NOT_AVAILABLE}.")
     print("\nSpeed-up of D vs A:", df[df.config == "D"].set_index("query")["speedup_vs_A"].to_dict())
 
 

@@ -6,11 +6,17 @@ Materialized views ($merge targets) and the partitioning-equivalent time-series 
 MongoDB has no CREATE MATERIALIZED VIEW. The equivalent is an aggregation that ends in $merge:
 the result is stored as a real collection and is refreshed (incrementally, by _id) on demand.
 """
+import logging
 import os
 from pymongo import MongoClient, ASCENDING
+from pymongo.errors import OperationFailure
 from dotenv import load_dotenv
 
 load_dotenv()
+log = logging.getLogger(__name__)
+
+TS_COLL = "charging_sessions_ts"
+NOT_AVAILABLE = "not available on this cluster"
 
 _DAY = {"$dateTrunc": {"date": "$start_time", "unit": "day"}}
 _MEASURES = {"sessions": {"$sum": 1}, "energy_kwh": {"$sum": "$energy_kwh"}, "revenue_inr": {"$sum": "$cost_inr"}}
@@ -68,21 +74,38 @@ def build_timeseries_collection(db):
     (the server stores documents in time-bucketed, compressed blocks and prunes buckets by
     start_time), needs no query routing across collections, and keeps one name to query.
     meta = the dimensions we filter/group by (station, city, connector type).
+
+    Returns the document count, or None when the server refuses or does not support it
+    ($out to a time-series collection needs MongoDB 7.0.3+; some Atlas free-tier clusters refuse it).
+    Then it is skipped with one log message and config C reports "not available on this cluster".
     """
-    db["charging_sessions"].aggregate([
-        {"$project": {"start_time": 1, "energy_kwh": 1, "cost_inr": 1, "duration_min": 1, "status": 1,
-                      "connector_id": 1, "time_key": 1,
-                      "meta": {"station_id": "$station_id", "city": "$station_city",
-                               "connector_type": "$connector_type"}}},
-        {"$out": {"db": db.name, "coll": "charging_sessions_ts",
-                  "timeseries": {"timeField": "start_time", "metaField": "meta", "granularity": "hours"}}}])
-    ts = db["charging_sessions_ts"]
-    ts.create_index([("meta.city", ASCENDING), ("start_time", ASCENDING)])
+    try:
+        db["charging_sessions"].aggregate([
+            {"$project": {"start_time": 1, "energy_kwh": 1, "cost_inr": 1, "duration_min": 1, "status": 1,
+                          "connector_id": 1, "time_key": 1,
+                          "meta": {"station_id": "$station_id", "city": "$station_city",
+                                   "connector_type": "$connector_type"}}},
+            {"$out": {"db": db.name, "coll": TS_COLL,
+                      "timeseries": {"timeField": "start_time", "metaField": "meta", "granularity": "hours"}}}])
+        ts = db[TS_COLL]
+        ts.create_index([("meta.city", ASCENDING), ("start_time", ASCENDING)])
+    except OperationFailure as e:
+        name = (e.details or {}).get("codeName") or f"code {e.code}"
+        log.warning("%s skipped: this server refused the time-series collection (%s). "
+                    "Config C (time-series) is %s; everything else works.", TS_COLL, name, NOT_AVAILABLE)
+        return None
     return ts.count_documents({})
+
+
+def timeseries_available(db):
+    """True when charging_sessions_ts exists and really is a time-series collection (read role is enough)."""
+    info = list(db.list_collections(filter={"name": TS_COLL}))
+    return bool(info) and info[0].get("type") == "timeseries"
 
 
 if __name__ == "__main__":
     db = MongoClient(os.getenv("MONGO_URI", "mongodb://localhost:27017"))[os.getenv("DB_NAME", "ev_charging_dw")]
     print("views:", refresh_all_views(db))
-    print("charging_sessions_ts docs:", build_timeseries_collection(db))
+    n = build_timeseries_collection(db)
+    print(f"{TS_COLL} docs:", n if n is not None else f"skipped ({NOT_AVAILABLE})")
     print("on-demand view:", build_on_demand_view(db))

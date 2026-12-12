@@ -328,6 +328,8 @@ def station_utilization_pct(db, under=15, over=80):
     under_used < `under`, over_used >= `over`, else normal."""
     first = db["charging_sessions"].find_one({}, {"start_time": 1}, sort=[("start_time", 1)])
     last = db["charging_sessions"].find_one({}, {"start_time": 1}, sort=[("start_time", -1)])
+    if first is None:                       # no sessions (empty or missing collection)
+        return []
     span_min = max((last["start_time"] - first["start_time"]).total_seconds() / 60, 1)
     return _agg(db, [
         {"$match": {"status": "completed"}},
