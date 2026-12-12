@@ -66,9 +66,11 @@ Remove-Item Env:MONGO_URI
 ### Time-series collection fallback (Atlas free tier)
 `charging_sessions_ts` (config C of the optimisation experiment) is built with `$out` to a time-series
 collection. That needs MongoDB 7.0.3+, and a free-tier cluster may refuse it. When the server refuses or does not
-support it, `python -m pipelines.views` logs **one** line and carries on:
+support it (an `OperationFailure`, or on the free tier often just a closed connection, `AutoReconnect`),
+`python -m pipelines.views` drops any half-created `charging_sessions_ts`, logs **one** line and carries on
+with the on-demand view:
 ```
-charging_sessions_ts skipped: this server refused the time-series collection (<code name>). Config C (time-series) is not available on this cluster; everything else works.
+time-series collection not available on this cluster, skipped (AutoReconnect)
 charging_sessions_ts docs: skipped (not available on this cluster)
 ```
 Nothing else depends on it. The Performance page then hides the config C rows of the stored experiment

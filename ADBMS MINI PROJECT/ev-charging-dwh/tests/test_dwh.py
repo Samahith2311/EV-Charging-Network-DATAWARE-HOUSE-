@@ -719,24 +719,45 @@ def test_geospatial_utilization_mode_without_sessions(db, monkeypatch):
 # ── Atlas free tier: time-series collection refused ─────────────────────────
 
 class _RefusingDB:
-    """Stands in for a cluster that refuses $out to a time-series collection."""
-    name = "refusing"
+    """Stands in for a cluster that refuses $out to a time-series collection (or drops the connection).
+    Everything except the $out aggregation goes to the real database `real`, if given."""
+    def __init__(self, exc, real=None):
+        self.exc, self.real, self.name = exc, real, getattr(real, "name", "refusing")
 
     def __getitem__(self, coll):
         return self
 
     def aggregate(self, *a, **k):
-        from pymongo.errors import OperationFailure
-        raise OperationFailure("$out with 'timeseries' is not allowed on this tier", code=8000,
-                               details={"codeName": "AtlasError"})
+        raise self.exc
+
+    def drop_collection(self, name):
+        if self.real is not None:
+            self.real.drop_collection(name)
 
 
 def test_timeseries_refusal_is_skipped_with_one_message(caplog):
+    from pymongo.errors import OperationFailure
     from pipelines import views
+    refused = OperationFailure("$out with 'timeseries' is not allowed on this tier", code=8000,
+                               details={"codeName": "AtlasError"})
     with caplog.at_level("WARNING", logger="pipelines.views"):
-        assert views.build_timeseries_collection(_RefusingDB()) is None
-    assert len(caplog.records) == 1
-    assert "charging_sessions_ts skipped" in caplog.text and "AtlasError" in caplog.text
+        assert views.build_timeseries_collection(_RefusingDB(refused)) is None
+    assert [r.getMessage() for r in caplog.records] == [
+        "time-series collection not available on this cluster, skipped (OperationFailure)"]
+
+
+def test_timeseries_connection_drop_cleans_up_and_view_still_builds(cube_db, caplog):
+    """Atlas free tier closes the connection (AutoReconnect): skip, drop the half-built collection, go on."""
+    from pymongo.errors import AutoReconnect
+    from pipelines import views
+    cube_db.create_collection(views.TS_COLL, timeseries={"timeField": "start_time"})   # half-created
+    with caplog.at_level("WARNING", logger="pipelines.views"):
+        assert views.build_timeseries_collection(_RefusingDB(AutoReconnect("connection closed"), cube_db)) is None
+    assert [r.getMessage() for r in caplog.records] == [
+        "time-series collection not available on this cluster, skipped (AutoReconnect)"]
+    assert views.TS_COLL not in cube_db.list_collection_names()
+    assert views.build_on_demand_view(cube_db) == "v_monthly_revenue"                  # the rest continues
+    assert len(list(cube_db.v_monthly_revenue.find())) > 0
 
 
 def test_timeseries_build_and_detection(cube_db):

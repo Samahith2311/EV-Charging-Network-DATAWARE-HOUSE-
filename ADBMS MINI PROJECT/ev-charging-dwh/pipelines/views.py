@@ -9,7 +9,7 @@ the result is stored as a real collection and is refreshed (incrementally, by _i
 import logging
 import os
 from pymongo import MongoClient, ASCENDING
-from pymongo.errors import OperationFailure
+from pymongo.errors import PyMongoError
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -77,7 +77,9 @@ def build_timeseries_collection(db):
 
     Returns the document count, or None when the server refuses or does not support it
     ($out to a time-series collection needs MongoDB 7.0.3+; some Atlas free-tier clusters refuse it).
-    Then it is skipped with one log message and config C reports "not available on this cluster".
+    Atlas free tier may also just close the connection (AutoReconnect), so any PyMongoError counts.
+    Then a half-created collection is dropped, one line is logged and config C reports
+    "not available on this cluster".
     """
     try:
         db["charging_sessions"].aggregate([
@@ -89,12 +91,14 @@ def build_timeseries_collection(db):
                       "timeseries": {"timeField": "start_time", "metaField": "meta", "granularity": "hours"}}}])
         ts = db[TS_COLL]
         ts.create_index([("meta.city", ASCENDING), ("start_time", ASCENDING)])
-    except OperationFailure as e:
-        name = (e.details or {}).get("codeName") or f"code {e.code}"
-        log.warning("%s skipped: this server refused the time-series collection (%s). "
-                    "Config C (time-series) is %s; everything else works.", TS_COLL, name, NOT_AVAILABLE)
+        return ts.count_documents({})
+    except PyMongoError as e:
+        try:
+            db.drop_collection(TS_COLL)         # no half-built time-series collection left behind
+        except PyMongoError:
+            pass                                # cluster still unreachable: nothing more we can clean up
+        log.warning("time-series collection %s, skipped (%s)", NOT_AVAILABLE, type(e).__name__)
         return None
-    return ts.count_documents({})
 
 
 def timeseries_available(db):
