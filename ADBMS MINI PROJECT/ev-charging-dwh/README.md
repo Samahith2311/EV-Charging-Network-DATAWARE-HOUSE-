@@ -115,7 +115,8 @@ Live traffic for the Live Monitor page: `python scripts/simulate_live.py --rate 
 ## Public deployment (Atlas + Streamlit Cloud)
 Full guide: [docs/deploy.md](docs/deploy.md). In short:
 - **Main file path** on Streamlit Cloud: `ADBMS MINI PROJECT/ev-charging-dwh/app/dashboard.py`
-  (dependencies: `app/requirements.txt`; theme: `.streamlit/config.toml` at the repository root).
+  (dependencies: `requirements.txt` and theme: `.streamlit/config.toml`, both at the repository root, because
+  Streamlit Cloud passes a requirements path with spaces to pip unquoted).
 - **DEMO_MODE**: set `DEMO_MODE = true` in the Streamlit secrets (read from `st.secrets`, then the
   environment; off by default locally). The dashboard then never writes: "Run fault detection scan" and
   "Refresh analytics_summary" are disabled and the sidebar says "Demo mode: read-only".

@@ -7,7 +7,7 @@ your accounts). What was run and verified locally:
 - the Python export/import path (`scripts/export_db.py`), into a separate MongoDB with authentication
   turned on, using a `readWrite` import user;
 - the dashboard started the way Streamlit Cloud starts it: from the **repository root**, in a fresh virtual
-  environment with **only** `app/requirements.txt` installed, against a **standalone** MongoDB (no replica set,
+  environment with **only** the deploy `requirements.txt` installed, against a **standalone** MongoDB (no replica set,
   so no Change Streams), with a **read-only** user, **no** time-series collection and `DEMO_MODE` on and off.
   All 11 pages load; the write buttons are disabled (demo mode) or show the read-only message (demo mode off).
 
@@ -85,8 +85,11 @@ shows the same line for its config C comparison; `scripts/run_experiment.py` mea
    ADBMS MINI PROJECT/ev-charging-dwh/app/dashboard.py
    ```
 4. **Advanced settings -> Python version**: 3.13 (the version the fresh-environment check used).
-5. Dependencies come from `ADBMS MINI PROJECT/ev-charging-dwh/app/requirements.txt` (next to the entry file).
-   It pins version ranges whose lower bounds were run; `pymongo` already includes `dnspython`, which
+5. Dependencies come from `requirements.txt` **at the repository root**, not from the project folder.
+   Why: Streamlit Cloud passes the path of a requirements file next to the entry file to pip unquoted, and the
+   spaces in "ADBMS MINI PROJECT" broke the build ("ERROR: Invalid requirement:
+   'PROJECT/ev-charging-dwh/app/requirements.txt'"). With no file next to the entry file it uses the root one.
+   Do not add a requirements file to `ev-charging-dwh/app/` again. The file pins version ranges whose lower bounds were run; `pymongo` already includes `dnspython`, which
    `mongodb+srv://` URIs need.
 6. The theme comes from `.streamlit/config.toml` **at the repository root**: Streamlit reads it from the
    directory it starts in, and Streamlit Cloud starts in the repository root. Keep it identical to
