@@ -427,7 +427,7 @@ def test_capacity_planning_ranks_and_classifies(db):
 def _weekly(n_days=120, pattern=(10, 12, 11, 13, 20, 30, 25)):
     import pandas as pd
     idx = pd.date_range("2024-01-01", periods=n_days, freq="D")
-    return pd.Series([pattern[d.dayofweek] for d in idx], index=idx, dtype=float)
+    return pd.Series([pattern[d.day_of_week] for d in idx], index=idx, dtype=float)
 
 
 def test_seasonal_forecast_reproduces_weekly_pattern():
@@ -435,7 +435,7 @@ def test_seasonal_forecast_reproduces_weekly_pattern():
     s = _weekly()
     f = fc.seasonal_naive_forecast(s, 14)
     assert len(f) == 14 and f.index[0] == s.index[-1] + __import__("pandas").Timedelta(days=1)
-    expected = [(10, 12, 11, 13, 20, 30, 25)[d.dayofweek] for d in f.index]
+    expected = [(10, 12, 11, 13, 20, 30, 25)[d.day_of_week] for d in f.index]
     assert [round(v, 6) for v in f] == pytest.approx(expected, rel=1e-9)
 
 

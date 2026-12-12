@@ -1,5 +1,10 @@
-streamlit>=1.37
-pymongo[srv]>=4.7
-pandas>=2.0
-plotly>=5.22
-python-dotenv>=1.0
+# Streamlit Community Cloud installs this file (it sits next to the entry file app/dashboard.py).
+# Lower bounds = versions the dashboard was run with; upper bounds stop the next major from breaking it
+# (plotly 7 removed scatter_mapbox, which is why the map uses scatter_map).
+# Verified: streamlit 1.60 + pandas 2.3 + plotly 6.9 + pymongo 4.19 (dev machine) and
+#           streamlit 1.68 + pandas 3.1 + plotly 7.2 + pymongo 4.20 (fresh install from this file).
+streamlit>=1.60,<2
+pymongo>=4.7,<5          # includes dnspython, needed for mongodb+srv:// URIs (the [srv] extra is gone)
+pandas>=2.2,<4
+plotly>=6.0,<8
+python-dotenv>=1.0,<2

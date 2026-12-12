@@ -268,8 +268,7 @@ def _chart_layout():
 
 def _plot(fig, **kw):
     """Every chart: full width and theme=None so the Plotly template, not Streamlit's theme, styles it."""
-    kw.pop("use_container_width", None)
-    st.plotly_chart(fig, use_container_width=True, theme=None, **kw)
+    st.plotly_chart(fig, width="stretch", theme=None, **kw)
 
 
 def _footer():
@@ -333,12 +332,12 @@ if page == PAGES[0]:
     st.subheader("Sessions by city")
     city_df = df(q(olap.city_rollup))
     if not city_df.empty:
-        city_df.rename(columns={"_id": "city"}, inplace=True)
+        city_df = city_df.rename(columns={"_id": "city"})
         fig = px.bar(city_df, x="city", y="sessions",
                      labels={"sessions": "Sessions", "energy_kwh": "Energy (kWh)"},
                      title="Completed sessions per city")
         fig.update_layout(**_chart_layout())
-        _plot(fig, use_container_width=True)
+        _plot(fig)
     else:
         st.warning("No session data found. Run the data generator first.")
 
@@ -373,8 +372,8 @@ elif page == PAGES[1]:
                          title=f"Sessions per {level}" + (f" in {year}" if m is None else f" in {year}-{m:02d}"
                                                           + ("" if dd is None else f"-{dd:02d}")))
             fig.update_layout(**_chart_layout())
-            _plot(fig, use_container_width=True)
-            st.dataframe(rows.drop(columns=["_id"]), use_container_width=True)
+            _plot(fig)
+            st.dataframe(rows.drop(columns=["_id"]), width="stretch")
         else:
             st.info("No sessions in this period.")
 
@@ -388,7 +387,7 @@ elif page == PAGES[1]:
             peak = {8, 9, 10, 18, 19, 20, 21, 22}     # same rule as dim_time.is_peak_hour
             fig.update_traces(marker_color=[ACCENT if h in peak else NEUTRAL for h in data["hour"]])
             fig.update_layout(**_chart_layout())
-            _plot(fig, use_container_width=True)
+            _plot(fig)
         else:
             st.info("No hourly data available.")
 
@@ -402,13 +401,13 @@ elif page == PAGES[1]:
                           title="Daily session count")
             fig.update_traces(line_color=ACCENT)
             fig.update_layout(**_chart_layout())
-            _plot(fig, use_container_width=True)
+            _plot(fig)
             fig2 = px.area(data, x="date", y="energy_kwh",
                            labels={"date": "Date", "energy_kwh": "Energy (kWh)"},
                            title="Daily energy dispensed (kWh)")
             fig2.update_traces(fillcolor="rgba(227,168,87,0.16)", line_color=ACCENT)
             fig2.update_layout(**_chart_layout())
-            _plot(fig2, use_container_width=True)
+            _plot(fig2)
         else:
             st.info("No daily data available.")
 
@@ -421,7 +420,7 @@ elif page == PAGES[1]:
                          labels={"month": "Month", "value": "Value"},
                          title="Monthly sessions and revenue")
             fig.update_layout(**_chart_layout())
-            _plot(fig, use_container_width=True)
+            _plot(fig)
         else:
             st.info("No monthly data available.")
 
@@ -439,7 +438,7 @@ elif page == PAGES[1]:
             fig.update_layout(title="Revenue: daily vs 7-day rolling average",
                               xaxis_title="Date", yaxis_title="Revenue (INR)",
                               **_chart_layout())
-            _plot(fig, use_container_width=True)
+            _plot(fig)
         else:
             st.info("No rolling average data available.")
 
@@ -469,7 +468,7 @@ elif page == PAGES[2]:
                         labels=dict(x="Hour", y="Day", color="Sessions"),
                         title="Sessions: Weekday vs Hour", aspect="auto")
         fig.update_layout(**_chart_layout())
-        _plot(fig, use_container_width=True)
+        _plot(fig)
 
         pivot_e = data.pivot_table(index="day", columns="hour",
                                     values="energy_kwh", aggfunc="sum").fillna(0)
@@ -478,7 +477,7 @@ elif page == PAGES[2]:
                          labels=dict(x="Hour", y="Day", color="kWh"),
                          title="Energy (kWh): Weekday vs Hour", aspect="auto")
         fig2.update_layout(**_chart_layout())
-        _plot(fig2, use_container_width=True)
+        _plot(fig2)
     else:
         st.warning("No peak load data available.")
 
@@ -512,13 +511,13 @@ elif page == PAGES[3]:
                          labels={"sessions": "Sessions", "label": "Station"},
                          title=f"Top {limit} Stations by Sessions")
             fig.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
-            _plot(fig, use_container_width=True)
+            _plot(fig)
         with col2:
             fig2 = px.bar(data, x="revenue_inr", y="label", orientation="h",
                           labels={"revenue_inr": "Revenue (INR)", "label": "Station"},
                           title=f"Top {limit} Stations by Revenue")
             fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
-            _plot(fig2, use_container_width=True)
+            _plot(fig2)
     else:
         st.warning("No station utilization data available.")
 
@@ -526,12 +525,12 @@ elif page == PAGES[3]:
     st.subheader("Connector type breakdown")
     cdata = df(q(olap.connector_type_breakdown))
     if not cdata.empty:
-        cdata.rename(columns={"_id": "type"}, inplace=True)
+        cdata = cdata.rename(columns={"_id": "type"})
         cdata = cdata.sort_values("sessions")
         fig3 = px.bar(cdata, x="sessions", y="type", orientation="h",
                       labels={"sessions": "Sessions", "type": ""}, title="Sessions by connector type")
         fig3.update_layout(**_chart_layout())
-        _plot(fig3, use_container_width=True)
+        _plot(fig3)
     else:
         st.info("No connector type data available.")
 
@@ -571,14 +570,14 @@ elif page == PAGES[4]:
         util["lat"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][1])
         util["lon"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][0])
         util["name"] = util["station_id"].map(lambda i: locs[i].get("name", ""))
-        fig = px.scatter_mapbox(util, lat="lat", lon="lon", color="utilization_pct", range_color=(0, 100),
+        fig = px.scatter_map(util, lat="lat", lon="lon", color="utilization_pct", range_color=(0, 100),
                                 hover_name="name", hover_data={"city": True, "sessions": True, "class": True,
                                                                "lat": False, "lon": False},
-                                mapbox_style="open-street-map", zoom=4, center={"lat": 20.5, "lon": 78.9},
+                                map_style="open-street-map", zoom=4, center={"lat": 20.5, "lon": 78.9},
                                 title="Station utilization (% of busiest station in the same city)")
         fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=580,
                           paper_bgcolor="#0E1117", font_color="#fff")
-        _plot(fig, use_container_width=True, config={"scrollZoom": True})
+        _plot(fig, config={"scrollZoom": True})
     elif stations:
         sdf = pd.DataFrame([{
             "name":       s.get("name", ""),
@@ -594,7 +593,7 @@ elif page == PAGES[4]:
 
         sdf = sdf.dropna(subset=["lat", "lon"])
         if not sdf.empty:
-            fig = px.scatter_mapbox(
+            fig = px.scatter_map(
                 sdf,
                 lat="lat", lon="lon", color="status",
                 size_max=14,
@@ -603,16 +602,15 @@ elif page == PAGES[4]:
                             "connectors": True, "lat": False, "lon": False},
                 color_discrete_map={"active": MAPDARK, "inactive": MUTED,
                                     "maintenance": DANGER},
-                mapbox_style="open-street-map",
+                map_style="open-street-map",
                 zoom=4.5, center={"lat": 20.5, "lon": 78.9},
                 title=f"EV Charging Stations — {state_filter}",
             )
             fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0},
                               height=580, paper_bgcolor="#0E1117",
                               dragmode="zoom", font_color="#fff")
-            _plot(fig, use_container_width=True,
-                            config={"scrollZoom": True, "displayModeBar": True,
-                                    "modeBarButtonsToAdd": ["zoomin2d", "zoomout2d"]})
+            _plot(fig, config={"scrollZoom": True, "displayModeBar": True,
+                               "modeBarButtonsToAdd": ["zoomin2d", "zoomout2d"]})
             st.caption(f"{len(sdf):,} stations shown.")
         else:
             st.warning("No valid station coordinates found for this filter.")
@@ -652,7 +650,7 @@ elif page == PAGES[4]:
                     "Max power (kW)": r.get("max_power_kw"),
                 } for r in results])
                 st.success(f"Found {len(rdf)} station(s) within {radius} km.")
-                st.dataframe(rdf, use_container_width=True)
+                st.dataframe(rdf, width="stretch")
             else:
                 st.warning(f"No available chargers within {radius} km of the selected location.")
 
@@ -677,7 +675,7 @@ elif page == PAGES[5]:
             display_cols = [c for c in ["detected_at", "station_name", "city",
                                          "connector_type", "power_kw", "fault_type"]
                             if c in open_f.columns]
-            st.dataframe(open_f[display_cols], use_container_width=True)
+            st.dataframe(open_f[display_cols], width="stretch")
         else:
             st.success("All systems operational — no open faults.")
 
@@ -694,7 +692,7 @@ elif page == PAGES[5]:
                              labels={"count": "Fault count", "city": "City"},
                              color_discrete_sequence=[DANGER, NEUTRAL, MUTED])
                 fig.update_layout(**_chart_layout())
-                _plot(fig, use_container_width=True)
+                _plot(fig)
             else:
                 st.info("No open faults to chart.")
 
@@ -730,13 +728,13 @@ elif page == PAGES[6]:
         if not ts_ok:                       # e.g. Atlas free tier: no time-series collection here
             pr = pr[pr["config"] != "C"]
             st.info(f"Config C (time-series collection): {NOT_AVAILABLE}.")
-        st.dataframe(pr, use_container_width=True)
+        st.dataframe(pr, width="stretch")
         figp = px.bar(pr, x="query", y="exec_ms", color="config", barmode="group", log_y=True,
                       color_discrete_map={"A": MUTED, "B": NEUTRAL, "C": PALE, "D": ACCENT, "V": MAPDARK},
                       labels={"exec_ms": "execution time (ms, log scale)"}, title="Query time by configuration")
         figp.update_yaxes(dtick=1)           # log axis: label powers of ten only, no minor-tick digits
         figp.update_layout(**_chart_layout())
-        _plot(figp, use_container_width=True)
+        _plot(figp)
     else:
         st.info("No results yet. Run: python scripts/run_experiment.py")
     st.divider()
@@ -810,7 +808,7 @@ elif page == PAGES[7]:
                       labels={"_id": "Month", "units_kwh": "Units (kWh)"}, title="Monthly units consumed")
         fig.update_traces(line_color=ACCENT)
         fig.update_layout(**_chart_layout())
-        _plot(fig, use_container_width=True)
+        _plot(fig)
         circ = df(q(aggregate, "analytics_summary", [
             {"$match": {"source": "TSSPDCL_OpenCity"}},
             {"$group": {"_id": "$circle", "units_kwh": {"$sum": "$units_kwh"}}},
@@ -818,7 +816,7 @@ elif page == PAGES[7]:
         fig2 = px.bar(circ, x="units_kwh", y="_id", orientation="h",
                       labels={"_id": "Circle", "units_kwh": "Units (kWh)"}, title="Top circles by units")
         fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
-        _plot(fig2, use_container_width=True)
+        _plot(fig2)
 
     st.divider()
     st.subheader("Bengaluru (BESCOM): annual EV-charging consumption")
@@ -832,9 +830,9 @@ elif page == PAGES[7]:
                       labels={"fiscal_year": "Fiscal year", "units_kwh": "Units (kWh)"},
                       title="HT vs LT units by fiscal year")
         fig3.update_layout(**_chart_layout())
-        _plot(fig3, use_container_width=True)
+        _plot(fig3)
         st.dataframe(bes.drop(columns=[c for c in ("period_date", "source", "data_grain") if c in bes.columns]),
-                     use_container_width=True)
+                     width="stretch")
     _footer()
 
 
@@ -862,13 +860,13 @@ elif page == PAGES[8]:
         else:
             st.error(f"{len(faults)} open fault(s): 3+ failed/interrupted sessions on a connector within 24 h.")
             cols = [c for c in ["detected_at", "station_name", "city", "connector_type", "fault_type"] if c in faults]
-            st.dataframe(faults[cols], use_container_width=True)
+            st.dataframe(faults[cols], width="stretch")
         st.subheader("Newest sessions")
         newest = df(live_sim.newest_sessions(db, 15))
         if newest.empty:
             st.info("No sessions yet.")
         else:
-            st.dataframe(newest, use_container_width=True)
+            st.dataframe(newest, width="stretch")
         if s["sessions_last_hour"] == 0:
             st.info("Nothing in the last hour. Start the simulator to see live updates.")
         st.caption(f"Refreshed {live_sim.utcnow():%H:%M:%S} UTC")
@@ -904,11 +902,11 @@ elif page == PAGES[9]:
                 under_used=("class", lambda s: int((s == "under_used").sum())),
                 avg_reliability=("reliability_score", "mean"), repeated_faults=("repeated_faults", "sum"))
                 .round(1).reset_index())
-        st.dataframe(city, use_container_width=True)
+        st.dataframe(city, width="stretch")
         figc = px.bar(city, x="city", y=["over_used", "under_used"], barmode="group",
                       title="Over-used vs under-used stations per city")
         figc.update_layout(**_chart_layout())
-        _plot(figc, use_container_width=True)
+        _plot(figc)
 
         sel = st.multiselect("Filter by city", sorted(cap["city"].unique()))
         view = cap[cap["city"].isin(sel)] if sel else cap
@@ -918,13 +916,13 @@ elif page == PAGES[9]:
         with a:
             st.subheader("Candidates for more chargers")
             st.dataframe(view[view["recommendation"].isin(["Add chargers", "Fix reliability, then add chargers"])]
-                         .head(15)[show], use_container_width=True)
+                         .head(15)[show], width="stretch")
         with b:
             st.subheader("Most under-used")
             st.dataframe(view[view["class"] == "under_used"].sort_values("utilization_pct").head(15)[show],
-                         use_container_width=True)
+                         width="stretch")
         st.subheader("All stations")
-        st.dataframe(view[show], use_container_width=True)
+        st.dataframe(view[show], width="stretch")
         st.download_button("Download CSV", view.drop(columns=["station_id"]).to_csv(index=False),
                            file_name="capacity_planning.csv", mime="text/csv")
     _footer()
@@ -962,7 +960,7 @@ elif page == PAGES[10]:
                              line=dict(color=MUTED, dash="dot")))
     fig.add_trace(go.Scatter(x=future.index, y=future.values, name="Forecast", line=dict(color=ACCENT, dash="dash")))
     fig.update_layout(title=f"Daily energy: {choice}", xaxis_title="Date", yaxis_title="kWh", **_chart_layout())
-    _plot(fig, use_container_width=True)
+    _plot(fig)
     if bt["mape"] > 25:
         st.info("High error: a single city has only a few sessions per day, so daily energy is very noisy. "
                 "'All cities' is much more predictable.")
@@ -978,7 +976,7 @@ elif page == PAGES[10]:
     hourly, days = q(fc.hourly_profile, None if choice == "All cities" else choice)
     pt = fc.pricing_table(hourly, days, elast)
     st.dataframe(pt.rename(columns={"est_revenue_change_per_day": "ESTIMATED revenue change / day (INR)"}),
-                 use_container_width=True)
+                 width="stretch")
     st.metric("Estimated net revenue change per day (INR)", f"{pt['est_revenue_change_per_day'].sum():,.0f}")
     st.caption("This is an estimate that depends entirely on the elasticity assumption above")
     _footer()

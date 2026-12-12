@@ -63,9 +63,9 @@ def seasonal_naive_forecast(series, horizon=30):
     level = s.tail(LEVEL_DAYS).mean()
     recent = s.tail(INDEX_WEEKS * 7)
     overall = recent.mean()
-    idx = (recent.groupby(recent.index.dayofweek).mean() / overall) if overall else pd.Series(1.0, index=range(7))
+    idx = (recent.groupby(recent.index.day_of_week).mean() / overall) if overall else pd.Series(1.0, index=range(7))
     future = pd.date_range(s.index[-1] + pd.Timedelta(days=1), periods=horizon, freq="D")
-    return pd.Series([level * idx.get(d.dayofweek, 1.0) for d in future], index=future, name="forecast")
+    return pd.Series([level * idx.get(d.day_of_week, 1.0) for d in future], index=future, name="forecast")
 
 
 def flat_forecast(series, horizon=30):
