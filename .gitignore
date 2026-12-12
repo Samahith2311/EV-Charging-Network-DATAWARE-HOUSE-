@@ -1,0 +1,5 @@
+# Never commit real secrets, wherever Streamlit is started from.
+.streamlit/secrets.toml
+**/.streamlit/secrets.toml
+.env
+**/.env

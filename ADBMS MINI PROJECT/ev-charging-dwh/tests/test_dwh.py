@@ -796,3 +796,21 @@ def test_cached_overview_follows_the_date_filter(cube_db, monkeypatch):
     assert sessions() == "2"                                                # new filter -> new cache entry
     at.date_input[0].set_value((date(2022, 1, 1), date(2024, 12, 31))).run()
     assert sessions() == "4"
+
+
+def test_geospatial_utilization_mode_with_sessions(cube_db, monkeypatch):
+    """Regression: the cached station lookup must not take ObjectIds (UnhashableParamError)."""
+    at = _goto(_app(cube_db, monkeypatch, demo=False), "Geospatial map")
+    next(r for r in at.radio if r.label == "Colour stations by").set_value("Utilization (synthetic stations)").run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert not any("no utilization to map" in i.value for i in at.info)
+
+
+def test_repo_root_streamlit_config_matches_project_config():
+    """Streamlit Cloud starts in the repository root and reads .streamlit/config.toml from there."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.join(here, "..", "..", ".streamlit", "config.toml")
+    if not os.path.exists(root):
+        pytest.skip("not in the full repository layout")
+    settings = lambda p: [l.strip() for l in open(p, encoding="utf-8") if l.strip() and not l.lstrip().startswith("#")]
+    assert settings(root) == settings(os.path.join(here, ".streamlit", "config.toml"))

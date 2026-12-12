@@ -12,6 +12,7 @@ import plotly.io as pio
 import pandas as pd
 from calendar import monthrange
 from datetime import date, datetime, time as dtime, timedelta
+from bson import ObjectId
 from pymongo import MongoClient
 from dotenv import load_dotenv
 
@@ -28,7 +29,7 @@ st.set_page_config(
     page_title="EV Charging Network Analytics",
     page_icon="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M18 3l-9 15h7l-1 11 10-16h-7z' fill='%23E3A857'/></svg>",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",          # open on desktop, collapsed on phones (it covered the page)
 )
 
 # Design tokens. One accent (signal amber); everything else is a graphite ramp.
@@ -51,7 +52,9 @@ pio.templates["ev"] = go.layout.Template(layout=dict(
     colorway=[NEUTRAL, ACCENT, PALE, MUTED, MAPDARK],
     colorscale=dict(sequential=SEQ, sequentialminus=SEQ),
     title=dict(x=0, font=dict(size=14, color="#ededed")),
-    xaxis=_axis, yaxis=_axis, legend=dict(font=dict(color="#a1a1a6")),
+    xaxis=_axis, yaxis=_axis,
+    # horizontal legend above the plot: a side legend took ~40% of the width on a phone
+    legend=dict(font=dict(color="#a1a1a6"), orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
 ))
 pio.templates.default = "ev"
 px.defaults.template = "ev"
@@ -82,7 +85,7 @@ h3 { font-size: 1.0625rem !important; font-weight: 500 !important; letter-spacin
 
 /* layout */
 html, body, [data-testid="stAppViewContainer"] { overflow-x: hidden !important; max-width: 100vw; }
-.block-container { padding: 32px 32px 48px; max-width: 1440px; }
+.block-container { padding: 72px 32px 48px; max-width: 1440px; }   /* clear the 60px fixed header */
 [data-testid="stSidebar"] { min-width: 240px !important; max-width: 260px !important; background: var(--deep); }
 hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 
@@ -125,7 +128,7 @@ hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 @media (max-width: 768px) {
     h1 { font-size: 1.5rem !important; }
     [data-testid="stMetricValue"] { font-size: 22px; }
-    .block-container { padding: 16px 16px 32px; }
+    .block-container { padding: 68px 16px 32px; }
     [data-testid="column"] { min-width: 100% !important; flex: 1 1 100% !important; }
     input, select { min-height: 44px; }
 }
@@ -222,6 +225,13 @@ def find(d, coll, flt, proj, sort=None):
     return list(cur.sort(*sort) if sort else cur)
 
 
+def station_points(d, ids):
+    """Name and location of the given stations. ids are strings: ObjectIds are not hashable cache keys."""
+    return {str(s["_id"]): s for s in d["stations"].find(
+        {"_id": {"$in": [ObjectId(i) for i in ids]}, "location.coordinates": {"$size": 2}},
+        {"name": 1, "location": 1})}
+
+
 def flash(msg=None):
     """Keep a success message across st.rerun(): flash(msg) stores it, flash() shows and clears it."""
     if msg is not None:
@@ -263,11 +273,28 @@ def df(data):
 
 
 def _chart_layout():
-    return dict(margin=dict(l=8, r=8, t=48, b=8))      # colours, fonts and grid come from the "ev" template
+    # colours, fonts and grid come from the "ev" template; t=84 leaves room for the title and the legend row
+    return dict(margin=dict(l=8, r=8, t=84, b=8))
+
+
+# Maps: transparent paper like every other chart, legend/colour bar inside the map so they take no width
+# on a phone, and no scroll-wheel zoom (it trapped page scrolling over the map).
+MAP_LAYOUT = dict(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=480, paper_bgcolor="rgba(0,0,0,0)",
+                  # legend / colour bar sit on the light map tiles: light chip, dark text
+                  legend=dict(x=0.01, y=0.99, xanchor="left", yanchor="top", bgcolor="rgba(255,255,255,0.85)",
+                              font=dict(color="#1D2025")),
+                  coloraxis_colorbar=dict(thickness=10, len=0.45, x=0.99, xanchor="right", y=0.98, yanchor="top",
+                                          bgcolor="rgba(255,255,255,0.85)", tickfont=dict(color="#1D2025"),
+                                          title=dict(text="%", font=dict(color="#1D2025"))))
+MAP_CONFIG = {"scrollZoom": False, "displayModeBar": True}
+MAP_VIEW = dict(zoom=3.6, center={"lat": 22.0, "lon": 80.0})     # all of India, also at phone width
 
 
 def _plot(fig, **kw):
     """Every chart: full width and theme=None so the Plotly template, not Streamlit's theme, styles it."""
+    # no toolbar on ordinary charts: on touch screens it is always shown and covered the title.
+    # Maps pass their own config (they need the +/- zoom buttons).
+    kw.setdefault("config", {"displayModeBar": False})
     st.plotly_chart(fig, width="stretch", theme=None, **kw)
 
 
@@ -431,7 +458,7 @@ elif page == PAGES[1]:
             fig = go.Figure()
             fig.add_trace(go.Bar(x=data["date"], y=data["daily_revenue"],
                                  name="Daily revenue",
-                                 marker_color="rgba(0,200,83,0.4)"))
+                                 marker_color="rgba(139,147,161,0.35)"))
             fig.add_trace(go.Scatter(x=data["date"], y=data["rolling_7d_revenue"],
                                      name="7-day rolling average",
                                      line=dict(color=ACCENT, width=2)))
@@ -543,7 +570,7 @@ elif page == PAGES[3]:
 
 elif page == PAGES[4]:
     st.title("Geospatial map")
-    st.caption("Real BEE India charging station locations.; scroll or use +/- to zoom.")
+    st.caption("Real BEE India charging station locations. Use the +/- buttons to zoom and drag to pan.")
     guard("stations")
 
     state_filter = st.selectbox("Filter by state", ["All"] + [
@@ -558,10 +585,9 @@ elif page == PAGES[4]:
 
     if util_mode:
         util = df(q(olap.station_utilization_pct)).rename(columns={"_id": "station_id"})
-        locs = {} if util.empty else {
-            s["_id"]: s for s in q(find, "stations", {"_id": {"$in": list(util["station_id"])},
-                                                      "location.coordinates": {"$size": 2}},
-                                   {"name": 1, "location": 1})}
+        if not util.empty:
+            util["station_id"] = util["station_id"].astype(str)
+        locs = {} if util.empty else q(station_points, tuple(sorted(util["station_id"])))
         if locs:                             # keep only stations that still exist and have coordinates
             util = util[util["station_id"].isin(locs)].copy()
     if util_mode and not locs:
@@ -573,11 +599,10 @@ elif page == PAGES[4]:
         fig = px.scatter_map(util, lat="lat", lon="lon", color="utilization_pct", range_color=(0, 100),
                                 hover_name="name", hover_data={"city": True, "sessions": True, "class": True,
                                                                "lat": False, "lon": False},
-                                map_style="open-street-map", zoom=4, center={"lat": 20.5, "lon": 78.9},
+                                map_style="open-street-map", **MAP_VIEW,
                                 title="Station utilization (% of busiest station in the same city)")
-        fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=580,
-                          paper_bgcolor="#0E1117", font_color="#fff")
-        _plot(fig, config={"scrollZoom": True})
+        fig.update_layout(**MAP_LAYOUT)
+        _plot(fig, config=MAP_CONFIG)
     elif stations:
         sdf = pd.DataFrame([{
             "name":       s.get("name", ""),
@@ -602,15 +627,11 @@ elif page == PAGES[4]:
                             "connectors": True, "lat": False, "lon": False},
                 color_discrete_map={"active": MAPDARK, "inactive": MUTED,
                                     "maintenance": DANGER},
-                map_style="open-street-map",
-                zoom=4.5, center={"lat": 20.5, "lon": 78.9},
+                map_style="open-street-map", **MAP_VIEW,
                 title=f"EV Charging Stations — {state_filter}",
             )
-            fig.update_layout(margin={"r": 0, "t": 40, "l": 0, "b": 0},
-                              height=580, paper_bgcolor="#0E1117",
-                              dragmode="zoom", font_color="#fff")
-            _plot(fig, config={"scrollZoom": True, "displayModeBar": True,
-                               "modeBarButtonsToAdd": ["zoomin2d", "zoomout2d"]})
+            fig.update_layout(**MAP_LAYOUT)
+            _plot(fig, config=MAP_CONFIG)
             st.caption(f"{len(sdf):,} stations shown.")
         else:
             st.warning("No valid station coordinates found for this filter.")
@@ -675,7 +696,7 @@ elif page == PAGES[5]:
             display_cols = [c for c in ["detected_at", "station_name", "city",
                                          "connector_type", "power_kw", "fault_type"]
                             if c in open_f.columns]
-            st.dataframe(open_f[display_cols], width="stretch")
+            st.dataframe(open_f[display_cols], width="stretch", hide_index=True)
         else:
             st.success("All systems operational — no open faults.")
 
@@ -686,15 +707,16 @@ elif page == PAGES[5]:
             summary["type"]     = summary["_id"].apply(lambda x: x.get("fault_type", "Unknown"))
             summary["resolved"] = summary["_id"].apply(lambda x: x.get("resolved", False))
             open_summary = summary[~summary["resolved"]]
-            if not open_summary.empty:
-                fig = px.bar(open_summary, x="city", y="count", color="type",
-                             title="Open faults by city",
-                             labels={"count": "Fault count", "city": "City"},
-                             color_discrete_sequence=[DANGER, NEUTRAL, MUTED])
-                fig.update_layout(**_chart_layout())
-                _plot(fig)
-            else:
-                st.info("No open faults to chart.")
+            # nothing open: chart the fault history instead of a second "no open faults" message
+            shown = open_summary if not open_summary.empty else summary
+            fig = px.bar(shown.groupby(["city", "type"], as_index=False)["count"].sum(), x="city", y="count",
+                         color="type", title="Open faults by city" if not open_summary.empty
+                         else "Recorded faults by city (all resolved)",
+                         labels={"count": "Faults", "city": "", "type": "Fault type"},
+                         color_discrete_sequence=[DANGER, NEUTRAL, MUTED] if not open_summary.empty
+                         else [NEUTRAL, MUTED, PALE])            # red only for faults that are open now
+            fig.update_layout(**_chart_layout())
+            _plot(fig)
 
     st.divider()
     flash()
@@ -902,8 +924,10 @@ elif page == PAGES[9]:
                 under_used=("class", lambda s: int((s == "under_used").sum())),
                 avg_reliability=("reliability_score", "mean"), repeated_faults=("repeated_faults", "sum"))
                 .round(1).reset_index())
-        st.dataframe(city, width="stretch")
-        figc = px.bar(city, x="city", y=["over_used", "under_used"], barmode="group",
+        st.dataframe(city, width="stretch", hide_index=True)
+        figc = px.bar(city.rename(columns={"over_used": "Over-used", "under_used": "Under-used"}), x="city",
+                      y=["Over-used", "Under-used"], barmode="group",
+                      labels={"city": "", "value": "Stations", "variable": ""},
                       title="Over-used vs under-used stations per city")
         figc.update_layout(**_chart_layout())
         _plot(figc)
@@ -916,13 +940,13 @@ elif page == PAGES[9]:
         with a:
             st.subheader("Candidates for more chargers")
             st.dataframe(view[view["recommendation"].isin(["Add chargers", "Fix reliability, then add chargers"])]
-                         .head(15)[show], width="stretch")
+                         .head(15)[show], width="stretch", hide_index=True)
         with b:
             st.subheader("Most under-used")
             st.dataframe(view[view["class"] == "under_used"].sort_values("utilization_pct").head(15)[show],
-                         width="stretch")
+                         width="stretch", hide_index=True)
         st.subheader("All stations")
-        st.dataframe(view[show], width="stretch")
+        st.dataframe(view[show], width="stretch", hide_index=True)
         st.download_button("Download CSV", view.drop(columns=["station_id"]).to_csv(index=False),
                            file_name="capacity_planning.csv", mime="text/csv")
     _footer()

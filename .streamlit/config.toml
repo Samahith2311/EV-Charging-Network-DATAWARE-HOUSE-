@@ -1,0 +1,15 @@
+# Streamlit reads .streamlit/config.toml from the directory it is started in. Streamlit Community
+# Cloud starts in the repository root, so this copy is the one the deployed dashboard uses.
+# Keep it identical to ADBMS MINI PROJECT/ev-charging-dwh/.streamlit/config.toml (used for local runs).
+
+# Theme: graphite surfaces, one amber accent. Component-level styling lives in app/dashboard.py.
+[theme]
+base = "dark"
+primaryColor = "#E3A857"
+backgroundColor = "#141415"
+secondaryBackgroundColor = "#19191b"
+textColor = "#ededed"
+font = "sans serif"
+
+[client]
+toolbarMode = "minimal"
