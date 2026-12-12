@@ -577,3 +577,112 @@ def test_export_import_roundtrip_keeps_docs_indexes_and_validator(db, tmp_path):
         assert target.stations.count_documents({}) == 2
     finally:
         db.client.drop_database(target.name)
+
+
+# ── deployment: DEMO_MODE, read-only user, page guards ──────────────────────
+
+def test_as_bool_accepts_secrets_and_env_spellings():
+    from services.runtime import as_bool
+    assert as_bool(True) and as_bool("true") and as_bool("TRUE") and as_bool("1") and as_bool(" yes ") and as_bool(1)
+    assert not as_bool(False) and not as_bool("false") and not as_bool("0") and not as_bool("") and not as_bool(0)
+    assert as_bool(None) is False and as_bool(None, default=True) is True
+
+
+def test_write_error_messages_are_clear_and_leak_nothing():
+    from pymongo.errors import OperationFailure
+    from services.runtime import is_permission_error, write_error_message
+    local = OperationFailure('not authorized on ev_charging_dw to execute command { insert: "charger_faults" }', code=13)
+    atlas = OperationFailure("user is not allowed to do action [insert] on [ev_charging_dw.charger_faults]", code=8000,
+                             details={"codeName": "AtlasError"})
+    other = OperationFailure("bad pipeline", code=2, details={"codeName": "BadValue"})
+    assert is_permission_error(local) and is_permission_error(atlas) and not is_permission_error(other)
+    assert not is_permission_error(ValueError("not authorized"))            # only server refusals count
+    assert "read-only" in write_error_message("Scan", local) and "read-only" in write_error_message("Scan", atlas)
+    assert write_error_message("Scan", other) == "Scan failed: the server refused the operation (BadValue)."
+    msg = write_error_message("Scan", ConnectionError("mongodb+srv://user:secret@host"))
+    assert msg == "Scan failed (ConnectionError)." and "secret" not in msg
+
+
+def test_collection_state_missing_empty_ok(db):
+    from services.runtime import collection_state
+    assert collection_state(db, "no_such_collection") == "missing"
+    assert collection_state(db, "stations") == "empty"                       # created by create_schema
+    add_station(db, "A", 73.85, 18.52)
+    assert collection_state(db, "stations") == "ok"
+
+
+DASHBOARD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app", "dashboard.py")
+
+
+def _app(db, monkeypatch, demo=None, env_demo=None):
+    """AppTest of the dashboard against the throwaway database; demo = st.secrets value, env_demo = env value."""
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setenv("DB_NAME", db.name)
+    monkeypatch.delenv("DEMO_MODE", raising=False)
+    if env_demo is not None:
+        monkeypatch.setenv("DEMO_MODE", env_demo)
+    at = AppTest.from_file(DASHBOARD, default_timeout=60)
+    if demo is not None:
+        at.secrets["DEMO_MODE"] = demo
+    return at.run()
+
+
+def _goto(at, page):
+    at.sidebar.radio[0].set_value(page).run()
+    assert not at.exception, [e.value for e in at.exception]
+    return at
+
+
+def _button(at, label):
+    return next(b for b in at.button if b.label == label)
+
+
+def test_demo_mode_disables_every_write_button(db, monkeypatch):
+    from pipelines import fault_detection
+    calls = []
+    monkeypatch.setattr(fault_detection, "scan_and_detect", lambda *a, **k: calls.append(1) or 0)
+    at = _app(db, monkeypatch, demo=True)
+    assert not at.exception
+    assert any(c.value == "Demo mode: read-only" for c in at.sidebar.caption)
+    _goto(at, "Fault monitoring")
+    assert _button(at, "Run fault detection scan").disabled
+    _button(at, "Run fault detection scan").click().run()                  # even a forced click writes nothing
+    assert calls == [] and db.charger_faults.count_documents({}) == 0
+    _goto(at, "Performance")
+    assert _button(at, "Refresh analytics_summary").disabled
+    _button(at, "Refresh analytics_summary").click().run()
+    assert "analytics_summary" not in db.list_collection_names() or db.analytics_summary.count_documents({}) == 0
+
+
+def test_demo_mode_read_from_environment(db, monkeypatch):
+    at = _app(db, monkeypatch, env_demo="true")
+    assert any(c.value == "Demo mode: read-only" for c in at.sidebar.caption)
+    at = _app(db, monkeypatch)                                              # default: off
+    assert not any(c.value == "Demo mode: read-only" for c in at.sidebar.caption)
+
+
+def test_normal_mode_scan_still_writes(db, monkeypatch):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    from datetime import timezone
+    now = datetime.now(timezone.utc).replace(tzinfo=None)                  # stored dates are naive UTC
+    for i in range(3):                                                      # 3 failures in 24 h, rule not fired yet
+        session(db, sid, cid, now - timedelta(hours=3 - i), "failed", fire_rule=False)
+    at = _goto(_app(db, monkeypatch, demo=False), "Fault monitoring")
+    assert not _button(at, "Run fault detection scan").disabled
+    _button(at, "Run fault detection scan").click().run()
+    assert not at.exception
+    assert db.charger_faults.count_documents({"resolved": False}) == 1
+    assert any("1 new fault" in s.value for s in at.success)
+
+
+def test_read_only_user_gets_message_not_traceback(db, monkeypatch):
+    from pymongo.errors import OperationFailure
+    from pipelines import fault_detection
+
+    def refuse(*a, **k):
+        raise OperationFailure('not authorized on ev to execute command { insert: "charger_faults" }', code=13)
+    monkeypatch.setattr(fault_detection, "scan_and_detect", refuse)
+    at = _goto(_app(db, monkeypatch), "Fault monitoring")
+    _button(at, "Run fault detection scan").click().run()
+    assert not at.exception
+    assert any("read-only" in e.value for e in at.error)

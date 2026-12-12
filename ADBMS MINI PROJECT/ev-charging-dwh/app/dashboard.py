@@ -16,7 +16,7 @@ from pymongo import MongoClient
 from dotenv import load_dotenv
 
 from pipelines import olap, spatial, fault_detection, performance as perf
-from services import live_sim
+from services import live_sim, runtime
 from pipelines import forecast as fc
 
 load_dotenv()
@@ -143,18 +143,43 @@ def _setting(name, default=None):
     return os.getenv(name, default)
 
 
-@st.cache_resource
-def get_db():
-    client = MongoClient(_setting("MONGO_URI", "mongodb://localhost:27017"), serverSelectionTimeoutMS=8000)
-    return client[_setting("DB_NAME", "ev_charging_dw")]
+@st.cache_resource(show_spinner=False)
+def get_db(uri, name):
+    # keyed by (uri, name), so a changed secret or another database gets its own client
+    return MongoClient(uri, serverSelectionTimeoutMS=8000)[name]
+
+# DEMO_MODE (public deployment): the dashboard never writes. Off by default for local use.
+DEMO_MODE = runtime.as_bool(_setting("DEMO_MODE"), default=False)
+if DEMO_MODE:
+    st.set_option("client.showErrorDetails", "type")    # public visitors never see a stack trace
 
 try:
-    db = get_db()
+    db = get_db(_setting("MONGO_URI", "mongodb://localhost:27017"), _setting("DB_NAME", "ev_charging_dw"))
     db.command("ping")
 except Exception as e:
     # type only: the message can contain host names; never print the connection string
     st.error(f"Database connection failed ({type(e).__name__}). Check MONGO_URI in st.secrets or .env.")
     st.stop()
+
+
+def run_write(action, fn):
+    """Run a write action. Returns its result, or None after showing a one-line error
+    (a read-only user gets a clear message, never a stack trace). Clears cached reads on success."""
+    try:
+        out = fn()
+    except Exception as e:      # OperationFailure (read-only user, unsupported on this tier) or a network error
+        st.error(runtime.write_error_message(action, e))
+        return None
+    st.cache_data.clear()
+    return out
+
+
+def flash(msg=None):
+    """Keep a success message across st.rerun(): flash(msg) stores it, flash() shows and clears it."""
+    if msg is not None:
+        st.session_state["_flash"] = msg
+    elif st.session_state.get("_flash"):
+        st.success(st.session_state.pop("_flash"))
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
@@ -181,6 +206,8 @@ with st.sidebar:
     st.markdown(f'<div class="lamp-row"><span class="lamp{" bad" if _open else ""}"></span>'
                 f'{"No open faults" if not _open else f"{_open} open fault" + ("s" if _open != 1 else "")}</div>',
                 unsafe_allow_html=True)
+    if DEMO_MODE:
+        st.caption("Demo mode: read-only")
 
 
 def df(data):
@@ -594,17 +621,16 @@ elif page == PAGES[5]:
                 st.info("No open faults to chart.")
 
     st.divider()
-    if st.button("Run fault detection scan"):
+    flash()
+    if st.button("Run fault detection scan", disabled=DEMO_MODE) and not DEMO_MODE:
         with st.spinner("Scanning charging sessions for fault patterns..."):
-            try:
-                n = fault_detection.scan_and_detect(db)
-                if n > 0:
-                    st.success(f"Scan complete. {n} new fault(s) detected and recorded.")
-                else:
-                    st.success("Scan complete. No new faults detected.")
-                st.rerun()
-            except Exception as e:
-                st.error(f"Fault scan failed: {e}")
+            n = run_write("Fault detection scan", lambda: fault_detection.scan_and_detect(db))
+        if n is not None:
+            flash(f"Scan complete. {n} new fault(s) detected and recorded." if n > 0
+                  else "Scan complete. No new faults detected.")
+            st.rerun()
+    if DEMO_MODE:
+        st.caption("Demo mode: read-only. The scan writes faults, so it is disabled here.")
 
     _footer()
 
@@ -659,16 +685,15 @@ elif page == PAGES[6]:
     st.divider()
     st.subheader("Rebuild materialized analytics")
     st.caption("Re-runs all $merge pipelines to refresh the analytics_summary collection")
-    if st.button("Refresh analytics_summary"):
-        try:
-            from pipelines.materialize import refresh_all
-            with st.spinner("Running $merge pipelines..."):
-                total = refresh_all(db)
-            from pipelines.views import refresh_all_views
-            counts = refresh_all_views(db)
-            st.success(f"Refresh complete. analytics_summary has {total:,} documents; views: {counts}")
-        except Exception as e:
-            st.error(f"Refresh failed: {e}")
+    if st.button("Refresh analytics_summary", disabled=DEMO_MODE) and not DEMO_MODE:
+        from pipelines.materialize import refresh_all
+        from pipelines.views import refresh_all_views
+        with st.spinner("Running $merge pipelines..."):
+            res = run_write("Refresh", lambda: (refresh_all(db), refresh_all_views(db)))
+        if res is not None:
+            st.success(f"Refresh complete. analytics_summary has {res[0]:,} documents; views: {res[1]}")
+    if DEMO_MODE:
+        st.caption("Demo mode: read-only. The refresh rewrites collections, so it is disabled here.")
 
     _footer()
 
