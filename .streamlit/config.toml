@@ -2,13 +2,14 @@
 # Cloud starts in the repository root, so this copy is the one the deployed dashboard uses.
 # Keep it identical to ADBMS MINI PROJECT/ev-charging-dwh/.streamlit/config.toml (used for local runs).
 
-# Theme: graphite surfaces, one amber accent. Component-level styling lives in app/dashboard.py.
+# Theme: light. Two quiet colours (oat, emerald), one loud one (coral, used only in charts).
+# The values come from app/theme.py; a test checks they match.
 [theme]
-base = "dark"
-primaryColor = "#E3A857"
-backgroundColor = "#141415"
-secondaryBackgroundColor = "#19191b"
-textColor = "#ededed"
+base = "light"
+primaryColor = "#1A7B6B"
+backgroundColor = "#F7F4F0"
+secondaryBackgroundColor = "#EFEAE2"
+textColor = "#1F2A27"
 font = "sans serif"
 
 [client]

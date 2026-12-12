@@ -27,52 +27,33 @@ load_dotenv()
 
 st.set_page_config(
     page_title="EV Charging Network Analytics",
-    page_icon="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M18 3l-9 15h7l-1 11 10-16h-7z' fill='%23E3A857'/></svg>",
+    page_icon="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M18 3l-9 15h7l-1 11 10-16h-7z' fill='%231A7B6B'/></svg>",
     layout="wide",
     initial_sidebar_state="auto",          # open on desktop, collapsed on phones (it covered the page)
 )
 
-# Design tokens. One accent (signal amber); everything else is a graphite ramp.
-FONT    = "IBM Plex Sans, system-ui, sans-serif"
-ACCENT  = "#E3A857"    # the one accent: selection, the key series, the figure that matters
-NEUTRAL = "#8B93A1"    # default data colour
-MUTED   = "#5B6370"
-PALE    = "#C9CED6"
-MAPDARK = "#3B4656"    # readable on the light OpenStreetMap tiles
-DANGER  = "#E5484D"
-HAIR    = "rgba(237,237,237,0.08)"
-SEQ     = [[0.0, "#1D2025"], [1.0, ACCENT]]   # the one sequential scale
-
-# One Plotly template for every chart (used with theme=None so Streamlit does not override it)
-_axis = dict(gridcolor=HAIR, zerolinecolor=HAIR, linecolor=HAIR, tickfont=dict(color="#85858b"), automargin=True,
-             title=dict(standoff=12, font=dict(size=12, color="#85858b")))
-pio.templates["ev"] = go.layout.Template(layout=dict(
-    font=dict(family=FONT, color="#a1a1a6", size=12),
-    paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-    colorway=[NEUTRAL, ACCENT, PALE, MUTED, MAPDARK],
-    colorscale=dict(sequential=SEQ, sequentialminus=SEQ),
-    title=dict(x=0, font=dict(size=14, color="#ededed")),
-    xaxis=_axis, yaxis=_axis,
-    # horizontal legend above the plot: a side legend took ~40% of the width on a phone
-    legend=dict(font=dict(color="#a1a1a6"), orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-))
-pio.templates.default = "ev"
+# Design tokens live in app/theme.py (two quiet colours, oat and emerald; one loud one, coral).
+from app.theme import (OAT, CARD, CARD_HOVER, EMERALD, EMERALD_DK, EMERALD_LT, EMERALD_XL, CORAL, TEXT, TEXT2,
+                       MUTED_TEXT, GREYGREEN, HAIR, MAP_SEQ, MAP_STYLE, register_plotly_template)
+register_plotly_template("ev")
 px.defaults.template = "ev"
 
 # ── Global CSS ────────────────────────────────────────────────────────────────
 
-st.markdown("""
+st.markdown(f"""
+<style>
+:root {{
+    --bg: {OAT}; --card: {CARD}; --card-hover: {CARD_HOVER}; --hair: {HAIR};
+    --text: {TEXT}; --text2: {TEXT2}; --muted: {MUTED_TEXT};
+    --accent: {EMERALD}; --accent-dark: {EMERALD_DK}; --alert: {CORAL}; --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}}
+</style>
+""" + """
 <meta name="description" content="EV charging network analytics: usage, faults and capacity, on MongoDB.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
 <style>
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500&display=swap');
-
-:root {
-    --bg: #141415; --deep: #0f0f10; --card: #19191b; --raised: #232325;
-    --hair: rgba(237,237,237,0.08); --text: #ededed; --text2: #a1a1a6; --muted: #85858b;
-    --accent: #E3A857; --ease: cubic-bezier(0.22, 1, 0.36, 1);
-}
 
 /* type: one family, weights 400 and 500 */
 .stApp { font-family: 'IBM Plex Sans', system-ui, sans-serif; }
@@ -82,11 +63,15 @@ h1 { font-size: 2rem !important; font-weight: 500 !important; letter-spacing: -0
 h2 { font-size: 1.25rem !important; font-weight: 500 !important; }
 h3 { font-size: 1.0625rem !important; font-weight: 500 !important; letter-spacing: 0; padding-top: 8px !important; }
 [data-testid="stCaptionContainer"] { color: var(--text2); font-size: 0.875rem; }
+/* Streamlit draws captions at opacity 0.6, which drops text2 below WCAG AA on oat: keep the real colour */
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] * { opacity: 1 !important; }
+/* success banners in the palette (Streamlit's default green text was 4.47:1, just under AA) */
+[data-testid="stAlertContentSuccess"] { color: var(--accent-dark) !important; }
 
 /* layout */
 html, body, [data-testid="stAppViewContainer"] { overflow-x: hidden !important; max-width: 100vw; }
 .block-container { padding: 72px 32px 48px; max-width: 1440px; }   /* clear the 60px fixed header */
-[data-testid="stSidebar"] { min-width: 240px !important; max-width: 260px !important; background: var(--deep); }
+[data-testid="stSidebar"] { min-width: 240px !important; max-width: 260px !important; background: var(--card); }
 hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 
 /* stat cards: label, figure. No accent border, no tint. */
@@ -100,10 +85,10 @@ hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 /* buttons: raised surface + hairline */
 .stButton > button, .stDownloadButton > button {
     border-radius: 8px; font-weight: 500; min-height: 36px; padding: 0 16px;
-    background: var(--raised); border: 1px solid var(--hair); color: var(--text);
+    background: var(--card); border: 1px solid var(--hair); color: var(--text);
     transition: background-color 150ms var(--ease), border-color 150ms var(--ease);
 }
-.stButton > button:hover, .stDownloadButton > button:hover { background: #2b2b2e; border-color: rgba(237,237,237,0.16); }
+.stButton > button:hover, .stDownloadButton > button:hover { background: var(--card-hover); border-color: var(--accent); }
 .stButton > button:active { transform: scale(0.98); }
 
 /* tables and inputs */
@@ -114,10 +99,10 @@ hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 .wordmark-sub { font-size: 12px; color: var(--muted); margin-bottom: 24px; }
 [data-testid="stSidebar"] [role="radiogroup"] { gap: 2px; }
 [data-testid="stSidebar"] [role="radiogroup"] label { padding: 6px 8px; border-radius: 8px; transition: background-color 150ms var(--ease); }
-[data-testid="stSidebar"] [role="radiogroup"] label:hover { background: var(--card); }
+[data-testid="stSidebar"] [role="radiogroup"] label:hover { background: var(--card-hover); }
 .lamp-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text2); }
-.lamp { width: 8px; height: 8px; border-radius: 50%; background: #4cc38a; flex: none; }
-.lamp.bad { background: #E5484D; }
+.lamp { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.lamp.bad { background: var(--alert); }
 
 /* footer */
 .app-footer { margin-top: 64px; padding: 16px 0 0; border-top: 1px solid var(--hair); color: var(--muted); font-size: 12px; }
@@ -280,12 +265,13 @@ def _chart_layout():
 # Maps: transparent paper like every other chart, legend/colour bar inside the map so they take no width
 # on a phone, and no scroll-wheel zoom (it trapped page scrolling over the map).
 MAP_LAYOUT = dict(margin={"r": 0, "t": 40, "l": 0, "b": 0}, height=480, paper_bgcolor="rgba(0,0,0,0)",
+                  modebar=dict(bgcolor="rgba(247,244,240,0.85)", color=TEXT2, activecolor=EMERALD),   # light toolbar
                   # legend / colour bar sit on the light map tiles: light chip, dark text
                   legend=dict(x=0.01, y=0.99, xanchor="left", yanchor="top", bgcolor="rgba(255,255,255,0.85)",
-                              font=dict(color="#1D2025")),
+                              font=dict(color=TEXT)),
                   coloraxis_colorbar=dict(thickness=10, len=0.45, x=0.99, xanchor="right", y=0.98, yanchor="top",
-                                          bgcolor="rgba(255,255,255,0.85)", tickfont=dict(color="#1D2025"),
-                                          title=dict(text="%", font=dict(color="#1D2025"))))
+                                          bgcolor="rgba(255,255,255,0.85)", tickfont=dict(color=TEXT),
+                                          title=dict(text="%", font=dict(color=TEXT))))
 MAP_CONFIG = {"scrollZoom": False, "displayModeBar": True}
 MAP_VIEW = dict(zoom=3.6, center={"lat": 22.0, "lon": 80.0})     # all of India, also at phone width
 
@@ -295,6 +281,8 @@ def _plot(fig, **kw):
     # no toolbar on ordinary charts: on touch screens it is always shown and covered the title.
     # Maps pass their own config (they need the +/- zoom buttons).
     kw.setdefault("config", {"displayModeBar": False})
+    # Streamlit's frontend fills an unset background with secondaryBackgroundColor: pin oat explicitly
+    fig.update_layout(plot_bgcolor=fig.layout.plot_bgcolor or OAT, paper_bgcolor=fig.layout.paper_bgcolor or OAT)
     st.plotly_chart(fig, width="stretch", theme=None, **kw)
 
 
@@ -412,7 +400,7 @@ elif page == PAGES[1]:
                          labels={"hour": "Hour of day", "sessions": "Sessions"},
                          title="Sessions by hour of day (peak hours highlighted)")
             peak = {8, 9, 10, 18, 19, 20, 21, 22}     # same rule as dim_time.is_peak_hour
-            fig.update_traces(marker_color=[ACCENT if h in peak else NEUTRAL for h in data["hour"]])
+            fig.update_traces(marker_color=[CORAL if h in peak else EMERALD for h in data["hour"]])
             fig.update_layout(**_chart_layout())
             _plot(fig)
         else:
@@ -426,13 +414,13 @@ elif page == PAGES[1]:
             fig = px.line(data, x="date", y="sessions",
                           labels={"date": "Date", "sessions": "Sessions"},
                           title="Daily session count")
-            fig.update_traces(line_color=ACCENT)
+            fig.update_traces(line_color=EMERALD)
             fig.update_layout(**_chart_layout())
             _plot(fig)
             fig2 = px.area(data, x="date", y="energy_kwh",
                            labels={"date": "Date", "energy_kwh": "Energy (kWh)"},
                            title="Daily energy dispensed (kWh)")
-            fig2.update_traces(fillcolor="rgba(227,168,87,0.16)", line_color=ACCENT)
+            fig2.update_traces(fillcolor="rgba(26,123,107,0.14)", line_color=EMERALD)
             fig2.update_layout(**_chart_layout())
             _plot(fig2)
         else:
@@ -458,10 +446,10 @@ elif page == PAGES[1]:
             fig = go.Figure()
             fig.add_trace(go.Bar(x=data["date"], y=data["daily_revenue"],
                                  name="Daily revenue",
-                                 marker_color="rgba(139,147,161,0.35)"))
+                                 marker_color=EMERALD_XL))
             fig.add_trace(go.Scatter(x=data["date"], y=data["rolling_7d_revenue"],
                                      name="7-day rolling average",
-                                     line=dict(color=ACCENT, width=2)))
+                                     line=dict(color=EMERALD_DK, width=2)))
             fig.update_layout(title="Revenue: daily vs 7-day rolling average",
                               xaxis_title="Date", yaxis_title="Revenue (INR)",
                               **_chart_layout())
@@ -599,7 +587,7 @@ elif page == PAGES[4]:
         fig = px.scatter_map(util, lat="lat", lon="lon", color="utilization_pct", range_color=(0, 100),
                                 hover_name="name", hover_data={"city": True, "sessions": True, "class": True,
                                                                "lat": False, "lon": False},
-                                map_style="open-street-map", **MAP_VIEW,
+                                map_style=MAP_STYLE, color_continuous_scale=MAP_SEQ, **MAP_VIEW,
                                 title="Station utilization (% of busiest station in the same city)")
         fig.update_layout(**MAP_LAYOUT)
         _plot(fig, config=MAP_CONFIG)
@@ -625,9 +613,9 @@ elif page == PAGES[4]:
                 hover_name="name",
                 hover_data={"city": True, "operator": True, "max_kw": True,
                             "connectors": True, "lat": False, "lon": False},
-                color_discrete_map={"active": MAPDARK, "inactive": MUTED,
-                                    "maintenance": DANGER},
-                map_style="open-street-map", **MAP_VIEW,
+                color_discrete_map={"active": EMERALD, "inactive": GREYGREEN,
+                                    "maintenance": CORAL},
+                map_style=MAP_STYLE, **MAP_VIEW,
                 title=f"EV Charging Stations — {state_filter}",
             )
             fig.update_layout(**MAP_LAYOUT)
@@ -713,8 +701,8 @@ elif page == PAGES[5]:
                          color="type", title="Open faults by city" if not open_summary.empty
                          else "Recorded faults by city (all resolved)",
                          labels={"count": "Faults", "city": "", "type": "Fault type"},
-                         color_discrete_sequence=[DANGER, NEUTRAL, MUTED] if not open_summary.empty
-                         else [NEUTRAL, MUTED, PALE])            # red only for faults that are open now
+                         color_discrete_sequence=[CORAL, EMERALD, GREYGREEN] if not open_summary.empty
+                         else [EMERALD, EMERALD_LT, GREYGREEN])   # coral only for faults that are open now
             fig.update_layout(**_chart_layout())
             _plot(fig)
 
@@ -752,7 +740,7 @@ elif page == PAGES[6]:
             st.info(f"Config C (time-series collection): {NOT_AVAILABLE}.")
         st.dataframe(pr, width="stretch")
         figp = px.bar(pr, x="query", y="exec_ms", color="config", barmode="group", log_y=True,
-                      color_discrete_map={"A": MUTED, "B": NEUTRAL, "C": PALE, "D": ACCENT, "V": MAPDARK},
+                      color_discrete_map={"A": GREYGREEN, "B": EMERALD_LT, "C": EMERALD, "D": EMERALD_DK, "V": TEXT2},
                       labels={"exec_ms": "execution time (ms, log scale)"}, title="Query time by configuration")
         figp.update_yaxes(dtick=1)           # log axis: label powers of ten only, no minor-tick digits
         figp.update_layout(**_chart_layout())
@@ -828,7 +816,7 @@ elif page == PAGES[7]:
         m3.metric("Records", f"{int(hyd['locations'].sum()):,}")
         fig = px.line(hyd, x="_id", y="units_kwh", markers=True,
                       labels={"_id": "Month", "units_kwh": "Units (kWh)"}, title="Monthly units consumed")
-        fig.update_traces(line_color=ACCENT)
+        fig.update_traces(line_color=EMERALD)
         fig.update_layout(**_chart_layout())
         _plot(fig)
         circ = df(q(aggregate, "analytics_summary", [
@@ -927,6 +915,7 @@ elif page == PAGES[9]:
         st.dataframe(city, width="stretch", hide_index=True)
         figc = px.bar(city.rename(columns={"over_used": "Over-used", "under_used": "Under-used"}), x="city",
                       y=["Over-used", "Under-used"], barmode="group",
+                      color_discrete_map={"Over-used": CORAL, "Under-used": EMERALD},   # over-used = the signal
                       labels={"city": "", "value": "Stations", "variable": ""},
                       title="Over-used vs under-used stations per city")
         figc.update_layout(**_chart_layout())
@@ -979,10 +968,10 @@ elif page == PAGES[10]:
     future = fc.seasonal_naive_forecast(series, 30)
     hist = series.tail(120)
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=hist.index, y=hist.values, name="Actual", line=dict(color=PALE)))
+    fig.add_trace(go.Scatter(x=hist.index, y=hist.values, name="Actual", line=dict(color=EMERALD)))
     fig.add_trace(go.Scatter(x=bt["forecast"].index, y=bt["forecast"].values, name="Backtest forecast",
-                             line=dict(color=MUTED, dash="dot")))
-    fig.add_trace(go.Scatter(x=future.index, y=future.values, name="Forecast", line=dict(color=ACCENT, dash="dash")))
+                             line=dict(color=GREYGREEN, dash="dot")))
+    fig.add_trace(go.Scatter(x=future.index, y=future.values, name="Forecast", line=dict(color=CORAL, dash="dash")))
     fig.update_layout(title=f"Daily energy: {choice}", xaxis_title="Date", yaxis_title="kWh", **_chart_layout())
     _plot(fig)
     if bt["mape"] > 25:

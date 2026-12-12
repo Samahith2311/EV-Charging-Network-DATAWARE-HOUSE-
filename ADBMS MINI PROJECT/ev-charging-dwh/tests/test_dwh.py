@@ -835,3 +835,24 @@ def test_repo_root_streamlit_config_matches_project_config():
         pytest.skip("not in the full repository layout")
     settings = lambda p: [l.strip() for l in open(p, encoding="utf-8") if l.strip() and not l.lstrip().startswith("#")]
     assert settings(root) == settings(os.path.join(here, ".streamlit", "config.toml"))
+
+
+# ── palette (app/theme.py) ──────────────────────────────────────────────────
+
+def test_palette_text_meets_wcag_aa():
+    from app import theme as t
+    for fg in (t.TEXT, t.TEXT2, t.MUTED_TEXT):                   # body text, captions, footer/ticks
+        for bg in (t.OAT, t.CARD):
+            assert t.contrast(fg, bg) >= 4.5, (fg, bg)
+    assert t.contrast(t.EMERALD, t.OAT) >= 4.5                   # primary colour is used for links/controls
+    assert t.contrast(t.CORAL, t.OAT) >= 3.0                     # coral: graphics only (non-text AA)
+    assert round(t.contrast("#FFFFFF", "#000000"), 1) == 21.0
+
+
+def test_streamlit_config_uses_the_palette():
+    from app import theme as t
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cfg = open(os.path.join(here, ".streamlit", "config.toml"), encoding="utf-8").read()
+    for key, val in (("base", "light"), ("primaryColor", t.EMERALD), ("backgroundColor", t.OAT),
+                     ("secondaryBackgroundColor", t.CARD), ("textColor", t.TEXT)):
+        assert f'{key} = "{val}"' in cfg, key
