@@ -22,32 +22,32 @@ data, indexing, materialized views, partitioning and measured query optimisation
 Taken from the live demo (1440 x 900).
 
 **Overview**: network totals for a date range and the imported real-data counts.
-![Overview](docs/img/overview.png)
+![Overview](docs/img/overview.png?v=2)
 
 **Time analytics, Hourly tab**: sessions by hour of day, peak hours in coral.
-![Time analytics, hourly](docs/img/time-analytics.png)
+![Time analytics, hourly](docs/img/time-analytics.png?v=2)
 
 **Time analytics, Drill-down tab**: OLAP drill-down from year to month to day to hour.
-![Time analytics, drill-down](docs/img/drilldown.png)
+![Time analytics, drill-down](docs/img/drilldown.png?v=2)
 
 **Peak load**: sessions and energy by weekday and hour.
-![Peak load](docs/img/peak-load.png)
+![Peak load](docs/img/peak-load.png?v=2)
 
 **Station utilization**: top stations by sessions and revenue, with city, connector and weekday filters.
-![Station utilization](docs/img/station-utilization.png)
+![Station utilization](docs/img/station-utilization.png?v=2)
 
 **Geospatial map**: real BEE station locations, default view Karnataka (all of India is one option away).
-![Geospatial map](docs/img/map.png)
+![Geospatial map](docs/img/map.png?v=2)
 
 **Fault monitoring**: open faults and recorded faults by city; the scan button is disabled on the read-only deployment.
-![Fault monitoring](docs/img/fault-monitoring.png)
+![Fault monitoring](docs/img/fault-monitoring.png?v=2)
 
 **Query performance**: the optimisation experiment (A baseline, B indexes, D materialized views); config C is
 not available on the Atlas free tier.
-![Query performance](docs/img/performance.png)
+![Query performance](docs/img/performance.png?v=2)
 
 **Forecast and pricing**: 30-day seasonal-naive forecast with a backtest against a flat baseline.
-![Forecast and pricing](docs/img/forecast.png)
+![Forecast and pricing](docs/img/forecast.png?v=2)
 
 **Trigger demo (terminal)**
 TODO: add `docs/img/demo_trigger.png`, a real screenshot of the terminal output of `python scripts/demo_trigger.py`.
