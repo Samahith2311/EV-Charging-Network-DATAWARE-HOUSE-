@@ -82,6 +82,7 @@ shows the same line for its config C comparison; `scripts/run_experiment.py` mea
 **Why two copies of `requirements.txt` and `.streamlit/config.toml`:** Streamlit Cloud starts in the repository
 root and reads them from there; the copies in `ev-charging-dwh/` are for local runs from the project folder.
 Keep both (a test checks that the two `config.toml` files match).
+
 1. Push the repository to GitHub (the real `secrets.toml` and `.env` are ignored).
 2. https://share.streamlit.io -> **Create app** -> choose the repository and the branch.
 3. **Main file path** (exactly, the repository root contains the project folder):

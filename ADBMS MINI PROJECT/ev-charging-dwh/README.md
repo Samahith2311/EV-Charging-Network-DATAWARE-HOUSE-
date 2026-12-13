@@ -108,7 +108,7 @@ Every PostgreSQL requirement has a MongoDB equivalent:
 | EXPLAIN before/after | `scripts/run_experiment.py` |
 
 Honest MongoDB-vs-SQL differences: [docs/mongodb_vs_sql.md](docs/mongodb_vs_sql.md).
-Answers to likely viva questions: [docs/viva_qa.md](docs/viva_qa.md).
+Answers to likely viva questions: [docs/viva_qa.md](docs/viva_qa.md). All documents: [docs/README.md](docs/README.md).
 
 ## Results summary
 From the final run (`report/results/`; timings are noisy single-machine numbers):
@@ -200,7 +200,7 @@ services/session_service.py   insert_session, resolve_fault, update_station_stat
 services/live_sim.py          live simulation helpers and live statistics
 scripts/                demo_trigger.py, business_questions.py, run_experiment.py, simulate_live.py, export_db.py
 tests/                  pytest suite
-docs/                   schema, replica set, bitmap note, viva Q&A
+docs/                   schema, MongoDB vs SQL, bitmap note, replica set, deployment, viva Q&A (index: docs/README.md)
 report/                 report chapters
 report/results/        generated outputs (CSV, PNG, markdown)
 ```
