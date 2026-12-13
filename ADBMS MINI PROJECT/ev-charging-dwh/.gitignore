@@ -8,3 +8,9 @@ ingestion/sources/
 .streamlit/secrets.toml
 dump/
 dump_bson/
+
+# test and OS clutter, logs (e.g. report/results/load_rejects.log)
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.log

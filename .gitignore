@@ -3,3 +3,16 @@
 **/.streamlit/secrets.toml
 .env
 **/.env
+
+# Python, test and OS clutter
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.log
+
+# local database dumps (scripts/export_db.py, mongodump)
+dump/
+dump_bson/
