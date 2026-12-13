@@ -1,7 +1,7 @@
 # EV Charging Network Analytics: ADBMS Data Warehouse (MongoDB)
 
 A data warehouse for EV charging sessions in India, built on **MongoDB 8 + PyMongo + Streamlit + Plotly**.
-**Live demo:** https://ev-charging-dataware-1.streamlit.app/ (read-only demo mode)
+**Live demo:** https://ev-charging-dataware-1.streamlit.app/ (read-only)
 
 It covers star/galaxy modelling, OLAP (roll-up, drill-down, slice, dice, pivot, cube), time-series
 analysis, an active database layer (triggers, functions, procedures), temporal (SCD Type 2) and spatial
@@ -119,7 +119,7 @@ Full guide: [docs/deploy.md](docs/deploy.md). In short:
   Streamlit Cloud passes a requirements path with spaces to pip unquoted).
 - **DEMO_MODE**: set `DEMO_MODE = true` in the Streamlit secrets (read from `st.secrets`, then the
   environment; off by default locally). The dashboard then never writes: "Run fault detection scan" and
-  "Refresh analytics_summary" are disabled and the sidebar says "Demo mode: read-only".
+  "Refresh analytics_summary" are disabled, each with a one-line caption (no "demo mode" label is shown).
 - **Read-only database user**: the app's `MONGO_URI` uses an Atlas user with only the `read` role on
   `ev_charging_dw`; a separate `readWrite` user is used only from your machine for the import. With a read-only
   user and DEMO_MODE off, write buttons show a clear "read-only" message instead of an error.

@@ -643,7 +643,7 @@ def test_demo_mode_disables_every_write_button(db, monkeypatch):
     monkeypatch.setattr(fault_detection, "scan_and_detect", lambda *a, **k: calls.append(1) or 0)
     at = _app(db, monkeypatch, demo=True)
     assert not at.exception
-    assert any(c.value == "Demo mode: read-only" for c in at.sidebar.caption)
+    assert not _demo_wording(at)                                            # setting enforced, label not shown
     _goto(at, "Fault monitoring")
     assert _button(at, "Run fault detection scan").disabled
     _button(at, "Run fault detection scan").click().run()                  # even a forced click writes nothing
@@ -654,11 +654,17 @@ def test_demo_mode_disables_every_write_button(db, monkeypatch):
     assert "analytics_summary" not in db.list_collection_names() or db.analytics_summary.count_documents({}) == 0
 
 
+def _demo_wording(at):
+    """Every visible text element that mentions demo mode (there should be none)."""
+    texts = [e.value for e in list(at.caption) + list(at.markdown) + list(at.info) + list(at.warning)]
+    return [t for t in texts if "demo mode" in str(t).lower()]
+
+
 def test_demo_mode_read_from_environment(db, monkeypatch):
-    at = _app(db, monkeypatch, env_demo="true")
-    assert any(c.value == "Demo mode: read-only" for c in at.sidebar.caption)
-    at = _app(db, monkeypatch)                                              # default: off
-    assert not any(c.value == "Demo mode: read-only" for c in at.sidebar.caption)
+    at = _goto(_app(db, monkeypatch, env_demo="true"), "Fault monitoring")
+    assert _button(at, "Run fault detection scan").disabled and not _demo_wording(at)
+    at = _goto(_app(db, monkeypatch), "Fault monitoring")                    # default: off
+    assert not _button(at, "Run fault detection scan").disabled
 
 
 def test_normal_mode_scan_still_writes(db, monkeypatch):

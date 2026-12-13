@@ -110,8 +110,8 @@ shows the same line for its config C comparison; `scripts/run_experiment.py` mea
 - "Run fault detection scan" (Fault monitoring) and "Refresh analytics_summary" (Performance) are disabled,
   and their code paths are skipped even if a click gets through. No other page writes (Live monitor only
   reads; "Run performance benchmarks" only runs `explain()`).
-- The sidebar shows the caption "Demo mode: read-only"; the disabled buttons have a caption too (on a phone the
-  sidebar starts collapsed).
+- No "demo mode" label is shown. Each disabled button has a one-line caption saying why it is disabled on this
+  deployment.
 - Uncaught errors show only the exception type, never a stack trace.
 
 Default: off (local use). Accepted values: `true/false`, `1/0`, `yes/no`, `on/off`.

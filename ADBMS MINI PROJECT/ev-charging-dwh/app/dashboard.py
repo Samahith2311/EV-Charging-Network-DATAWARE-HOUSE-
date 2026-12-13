@@ -249,8 +249,6 @@ with st.sidebar:
     st.markdown(f'<div class="lamp-row"><span class="lamp{" bad" if _open else ""}"></span>'
                 f'{"No open faults" if not _open else f"{_open} open fault" + ("s" if _open != 1 else "")}</div>',
                 unsafe_allow_html=True)
-    if DEMO_MODE:
-        st.caption("Demo mode: read-only")
 
 
 def df(data):
@@ -716,7 +714,7 @@ elif page == PAGES[5]:
                   else "Scan complete. No new faults detected.")
             st.rerun()
     if DEMO_MODE:
-        st.caption("Demo mode: read-only. The scan writes faults, so it is disabled here.")
+        st.caption("The scan writes faults to the database, so it is disabled on this deployment.")
 
     _footer()
 
@@ -788,7 +786,7 @@ elif page == PAGES[6]:
         if res is not None:
             st.success(f"Refresh complete. analytics_summary has {res[0]:,} documents; views: {res[1]}")
     if DEMO_MODE:
-        st.caption("Demo mode: read-only. The refresh rewrites collections, so it is disabled here.")
+        st.caption("The refresh rewrites collections, so it is disabled on this deployment.")
 
     _footer()
 
