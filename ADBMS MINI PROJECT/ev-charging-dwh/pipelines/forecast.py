@@ -30,6 +30,11 @@ def daily_energy_by_city(db):
         {"$match": {"status": "completed"}},
         {"$group": {"_id": {"d": {"$dateTrunc": {"date": "$start_time", "unit": "day"}}, "c": "$station_city"},
                     "energy_kwh": {"$sum": "$energy_kwh"}}}]))
+    return wide_daily_energy(rows)
+
+
+def wide_daily_energy(rows):
+    """Rows {_id: {d: day, c: city}, energy_kwh} -> DataFrame date x city; days without sessions are 0."""
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame({"date": [r["_id"]["d"] for r in rows], "city": [r["_id"]["c"] for r in rows],

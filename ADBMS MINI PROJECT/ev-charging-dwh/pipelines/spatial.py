@@ -82,3 +82,23 @@ def all_stations_geo(db, state=None):
          "location": 1, "status": 1, "max_power_kw": 1, "standards": 1,
          "total_connectors": 1},
     ))
+
+
+def station_map_points(db, state=None):
+    """Map layer for the dashboard: only name, status, lat and lon of each station, as four parallel lists
+    (small to cache and to send to the browser; ~29,700 stations for all of India). Status defaults to
+    'active' when missing, as on the map before."""
+    query = {"location": {"$ne": None}}
+    if state:
+        query["state"] = state
+    rows = db["stations"].aggregate([
+        {"$match": query},
+        {"$project": {"_id": 0, "name": {"$ifNull": ["$name", ""]}, "status": {"$ifNull": ["$status", "active"]},
+                      "lon": {"$arrayElemAt": ["$location.coordinates", 0]},
+                      "lat": {"$arrayElemAt": ["$location.coordinates", 1]}}},
+        {"$match": {"lat": {"$ne": None}, "lon": {"$ne": None}}}])
+    out = {"name": [], "status": [], "lat": [], "lon": []}
+    for r in rows:
+        for k in out:
+            out[k].append(r[k])
+    return out

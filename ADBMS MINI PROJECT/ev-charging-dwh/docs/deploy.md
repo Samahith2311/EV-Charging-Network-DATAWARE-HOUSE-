@@ -123,8 +123,22 @@ database user is read-only. Nothing was changed." instead of a stack trace.
 Only the `read` role. Startup runs `ping` and reads; it needs no replica set, no Change Streams and no write
 access. If a collection a page needs is missing or empty, that page shows one line
 ("No data for this page yet: the `<name>` collection is missing/empty in this database ...") instead of an error.
-Heavy aggregations are cached for 5 minutes (fault counts for 1 minute) and shared by all visitors, so a free
-instance and a free cluster see one query per page and filter combination per cache period.
+Heavy aggregations are cached for 1 hour with `DEMO_MODE` (10 minutes without it; fault counts and collection
+checks for 1 minute) and shared by all visitors, so a free instance and a free cluster see one query per page
+and filter combination per cache period.
+
+### Speed on the free tier
+- One `MongoClient` per server process (`st.cache_resource`), pinged once when it is created, not on every rerun.
+- Overview, Time analytics, Station utilization (unfiltered ranking), the Geospatial utilization layer and the
+  Forecast series read the materialized views (`mv_*`, built by `python -m pipelines.views`) instead of the
+  75,000 sessions. A view is used only while it is up to date (its session total equals the completed sessions
+  in `charging_sessions`); otherwise the page runs the raw pipeline, so results never change. After loading new
+  data, rebuild the views or those pages fall back to the slower raw queries.
+- Geospatial map: one state by default (Karnataka); "All India (… stations, slower)" is the last option. Only name,
+  status, latitude and longitude are loaded.
+- Live monitor: auto-refresh is off by default; when on, only the live panel reruns every 5 s.
+- Time analytics: only the open tab runs its query.
+- First visit: a splash screen while the app starts; skeletons the size of each card or chart while data loads.
 
 Local test of the secrets path: copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`, fill it in
 and run `streamlit run app/dashboard.py`.

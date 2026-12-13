@@ -900,3 +900,116 @@ def test_splash_cleared_when_a_page_stops_early(db, monkeypatch):
     at = _app(db, monkeypatch, demo=True)
     assert any("collection is missing" in i.value for i in at.info)
     assert not any('class="ev-splash"' in h for h in _html(at))
+
+
+# ── performance: materialized-view reads give the same results as the raw pipelines ──
+
+def _same(a, b):
+    """Rows equal, floats compared to 1e-9 (sums run in a different order)."""
+    if isinstance(a, dict):
+        return isinstance(b, dict) and list(a) == list(b) and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return isinstance(b, list) and len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+    return a == b
+
+
+# outputs sorted by a measure (sessions, utilization): rows with equal values may come in any order, in the raw
+# pipelines too, so these are compared as sets and checked to be sorted
+_RANKED = {"city_rollup": "sessions", "connector_type_breakdown": "sessions", "station_utilization": "sessions",
+           "station_utilization_pct": "utilization_pct"}
+
+
+def _same_result(name, a, b):
+    if name in _RANKED:
+        f = _RANKED[name]
+        assert [r[f] for r in a] == sorted((r[f] for r in a), reverse=True), name
+        a, b = sorted(a, key=lambda r: str(r["_id"])), sorted(b, key=lambda r: str(r["_id"]))
+    return _same(a, b)
+
+
+MV_PAIRS = [("city_rollup", olap.city_rollup), ("sessions_by_hour", olap.sessions_by_hour),
+            ("sessions_by_day", olap.sessions_by_day), ("sessions_by_month", olap.sessions_by_month),
+            ("window_7day_avg", olap.window_7day_avg), ("connector_type_breakdown", olap.connector_type_breakdown),
+            ("station_utilization", olap.station_utilization),
+            ("station_utilization_pct", olap.station_utilization_pct)]
+
+
+@pytest.fixture()
+def mv_db(cube_db):
+    from pipelines.views import refresh_all_views
+    sid, cid = add_station(cube_db, "C", 77.2, 28.6, city="Delhi", ctype="AC_Type2")
+    for i, k in enumerate((12.5, 30.25, 7.75)):                      # uneven floats, a third city
+        session(cube_db, sid, cid, datetime(2024, 3, 2 + i, 7 + i), kwh=k, city="Delhi", ctype="AC_Type2",
+                fire_rule=False)
+    session(cube_db, sid, cid, datetime(2024, 3, 9, 10), "failed", fire_rule=False)   # not in the views
+    refresh_all_views(cube_db)
+    return cube_db
+
+
+def test_mv_reads_equal_raw_pipelines(mv_db):
+    from pipelines import mv_reads as mv
+    for name, raw in MV_PAIRS:
+        assert mv.fresh(mv_db, {"sessions_by_hour": mv.HOURLY}.get(name, mv.DAILY)), name
+        assert _same_result(name, getattr(mv, name)(mv_db), raw(mv_db)), name
+    import pandas as pd
+    from pipelines import forecast as fc
+    pd.testing.assert_frame_equal(mv.daily_energy_by_city(mv_db), fc.daily_energy_by_city(mv_db))
+
+
+def test_mv_reads_fall_back_to_raw_when_views_are_stale_or_missing(mv_db, monkeypatch):
+    from pipelines import mv_reads as mv
+    sid = mv_db.stations.find_one({"name": "A"})["_id"]
+    cid = mv_db.connectors.find_one({"station_id": sid})["_id"]
+    session(mv_db, sid, cid, datetime(2024, 4, 1, 9), kwh=55, fire_rule=False)   # after the refresh
+    assert not mv.fresh(mv_db, mv.MONTHLY)
+    for name, raw in MV_PAIRS:
+        assert _same_result(name, getattr(mv, name)(mv_db), raw(mv_db)), name           # includes the new session
+    mv_db.drop_collection(mv.HOURLY)
+    assert not mv.fresh(mv_db, mv.HOURLY)
+    assert _same(mv.sessions_by_hour(mv_db), olap.sessions_by_hour(mv_db))
+
+
+def test_filtered_station_ranking_uses_the_raw_pipeline(mv_db):
+    from pipelines import mv_reads as mv
+    for kw in ({"cities": ["Pune"]}, {"connector_types": ["AC_Type2"]}, {"weekend": True}):
+        assert _same_result("station_utilization", mv.station_utilization(mv_db, 5, **kw),
+                            olap.station_utilization(mv_db, 5, **kw)), kw
+
+
+def test_station_map_points_has_only_the_map_columns(db):
+    from pipelines.spatial import station_map_points
+    add_station(db, "A", 73.85, 18.52)
+    sid, _ = add_station(db, "B", 77.6, 12.9, status="maintenance")
+    db.stations.update_one({"_id": sid}, {"$set": {"state": "KA"}})
+    pts = station_map_points(db)
+    assert set(pts) == {"name", "status", "lat", "lon"}
+    assert pts["lat"] == [18.52, 12.9] and pts["lon"] == [73.85, 77.6] and pts["status"] == ["active", "maintenance"]
+    assert station_map_points(db, state="KA")["name"] == ["B"]
+
+
+def test_geospatial_defaults_to_one_state_and_keeps_all_india(cube_db, monkeypatch):
+    at = _goto(_app(cube_db, monkeypatch, demo=True), "Geospatial map")
+    sel = next(s for s in at.selectbox if s.label == "Filter by state")
+    assert sel.value == "Karnataka" and sel.options[-1].startswith("All India (")
+    sel.set_value(sel.options[-1]).run()
+    assert not at.exception
+    assert any(c.value.startswith("2 stations shown") for c in at.caption)
+
+
+def test_live_monitor_auto_refresh_is_off_by_default(cube_db, monkeypatch):
+    at = _goto(_app(cube_db, monkeypatch, demo=True), "Live monitor")
+    assert at.toggle[0].label == "Auto-refresh every 5 s" and at.toggle[0].value is False
+
+
+def test_time_analytics_tabs_load_lazily(cube_db, monkeypatch):
+    calls = []
+    from pipelines import mv_reads as mv
+    for name in ("sessions_by_hour", "sessions_by_day", "sessions_by_month", "window_7day_avg"):
+        orig = getattr(mv, name)
+        monkeypatch.setattr(mv, name, lambda d, _o=orig, _n=name: calls.append(_n) or _o(d))
+    import streamlit as st
+    st.cache_data.clear()
+    _goto(_app(cube_db, monkeypatch, demo=True), "Time analytics")
+    assert calls == ["sessions_by_hour"]                                    # only the open (first) tab ran

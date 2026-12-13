@@ -127,7 +127,7 @@ Full guide: [docs/deploy.md](docs/deploy.md). In short:
   `python -m pipelines.views` skips it with one log line, and the Performance page shows config C as
   "not available on this cluster". Nothing else depends on it.
 - Startup needs no replica set, Change Streams or write access; a page whose collection is missing or empty
-  shows a message instead of an error. Heavy queries are cached for 5 minutes.
+  shows a message instead of an error. Heavy queries are cached (1 hour with DEMO_MODE, 10 minutes otherwise) and read the materialized views when they are up to date.
 
 Viva demo of the trigger: `python scripts/demo_trigger.py` (then `--cleanup`).
 For the real Change Stream, convert MongoDB to a single-node replica set:
