@@ -1013,3 +1013,25 @@ def test_time_analytics_tabs_load_lazily(cube_db, monkeypatch):
     st.cache_data.clear()
     _goto(_app(cube_db, monkeypatch, demo=True), "Time analytics")
     assert calls == ["sessions_by_hour"]                                    # only the open (first) tab ran
+
+
+# ── sidebar open-fault indicator ────────────────────────────────────────────
+
+def _sidebar_html(at):
+    return [str(m.value) for m in at.sidebar.markdown]
+
+
+def test_sidebar_shows_nothing_without_open_faults(cube_db, monkeypatch):
+    at = _app(cube_db, monkeypatch, demo=True)
+    assert not at.exception
+    assert not any("lamp-row" in h or "open fault" in h for h in _sidebar_html(at))
+    assert len(at.sidebar.divider) == 0
+
+
+def test_sidebar_shows_open_fault_count(db, monkeypatch):
+    sid, cid = add_station(db, "A", 73.85, 18.52)
+    t0 = datetime(2024, 5, 1, 10, 0)
+    for i, status in enumerate(("failed", "interrupted", "failed")):       # 3 failures in 24 h: one open fault
+        session(db, sid, cid, t0 + timedelta(hours=i), status)
+    at = _app(db, monkeypatch, demo=True)
+    assert any('class="lamp-row"' in h and "1 open fault<" in h for h in _sidebar_html(at))

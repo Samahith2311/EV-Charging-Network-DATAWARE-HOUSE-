@@ -102,9 +102,11 @@ hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 [data-testid="stSidebar"] [role="radiogroup"] { gap: 2px; }
 [data-testid="stSidebar"] [role="radiogroup"] label { padding: 6px 8px; border-radius: 8px; transition: background-color 150ms var(--ease); }
 [data-testid="stSidebar"] [role="radiogroup"] label:hover { background: var(--card-hover); }
-.lamp-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text2); }
-.lamp { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
-.lamp.bad { background: var(--alert); }
+/* open-fault chip: drawn only when a fault is open. Coral marks it (dot and border); the text stays dark,
+   because coral on the sidebar is below the WCAG AA contrast for text (see app/theme.py). */
+.lamp-row { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--text);
+            padding: 4px 10px; border: 1px solid var(--alert); border-radius: 999px; }
+.lamp { width: 8px; height: 8px; border-radius: 50%; background: var(--alert); flex: none; }
 
 /* footer */
 .app-footer { margin-top: 64px; padding: 16px 0 0; border-top: 1px solid var(--hair); color: var(--muted); font-size: 12px; }
@@ -382,11 +384,11 @@ with st.sidebar:
     st.markdown('<div class="wordmark">EV Charging</div><div class="wordmark-sub">Network analytics</div>',
                 unsafe_allow_html=True)
     page = st.radio("Navigate", PAGES, label_visibility="collapsed")
-    st.divider()
-    _open = q_live(count, "charger_faults", {"resolved": False})     # the signature: one status lamp
-    st.markdown(f'<div class="lamp-row"><span class="lamp{" bad" if _open else ""}"></span>'
-                f'{"No open faults" if not _open else f"{_open} open fault" + ("s" if _open != 1 else "")}</div>',
-                unsafe_allow_html=True)
+    _open = q_live(count, "charger_faults", {"resolved": False})
+    if _open:                           # only when something needs attention; zero open faults shows nothing
+        st.divider()
+        st.markdown(f'<div class="lamp-row" role="status"><span class="lamp"></span>'
+                    f'{_open} open fault{"s" if _open != 1 else ""}</div>', unsafe_allow_html=True)
 
 
 def df(data):
