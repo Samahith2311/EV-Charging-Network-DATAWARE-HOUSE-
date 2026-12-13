@@ -2,7 +2,8 @@
 EV Charging Network Analytics — Streamlit Dashboard
 Run: streamlit run app/dashboard.py  (from ev-charging-dwh/)
 """
-import hashlib, os, sys
+import hashlib, os, sys, time
+from contextlib import contextmanager
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import streamlit as st
@@ -109,8 +110,46 @@ hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 .app-footer a { color: var(--text2); text-decoration: none; }
 .app-footer a:hover { color: var(--text); }
 
+/* stat cards in a row share one height, even when a label wraps */
+[data-testid="stMetric"] { min-height: 92px; height: 100%; }
+
+/* first-load splash: covers the app until the first page is drawn, then removed by the script.
+   Fails safe: it fades out by itself after 12 s (e.g. if the page raised an error under it). */
+.ev-splash {
+    position: fixed; inset: 0; z-index: 1000001; background: var(--bg);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+    animation: ev-splash-out 400ms var(--ease) 12s forwards;
+}
+.ev-splash svg { width: 44px; height: 44px; }
+.ev-splash .t { font-size: 22px; font-weight: 500; color: var(--text); letter-spacing: -0.01em; text-align: center; }
+.ev-splash .s { font-size: 14px; color: var(--text2); text-align: center; padding: 0 24px; }
+.ev-splash .bar { width: 160px; height: 3px; border-radius: 3px; background: var(--card); overflow: hidden; margin-top: 8px; }
+.ev-splash .bar i { display: block; width: 40%; height: 100%; border-radius: 3px;
+                    background: linear-gradient(90deg, var(--accent), var(--alert));
+                    animation: ev-slide 1.1s var(--ease) infinite; }
+@keyframes ev-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@keyframes ev-splash-out { to { opacity: 0; visibility: hidden; } }
+
+/* loading skeletons: the same size as the card / chart they stand in for, so nothing moves when it arrives */
+.ev-skel { display: grid; gap: 16px; }
+.ev-skel.kpi { grid-template-columns: repeat(var(--cols, 4), minmax(0, 1fr)); }
+.ev-skel.two { grid-template-columns: 1fr 1fr; }
+.ev-skel > div { border-radius: 12px; border: 1px solid var(--hair); position: relative; overflow: hidden;
+                 background: var(--card); }
+.ev-skel > div::after { content: ""; position: absolute; inset: 0; transform: translateX(-100%);
+                        background: linear-gradient(90deg, transparent, rgba(255,255,255,0.45), transparent);
+                        animation: ev-shimmer 1.4s ease-in-out infinite; }
+.ev-skel-label { font-size: 13px; color: var(--text2); margin-bottom: 8px; }
+@keyframes ev-shimmer { to { transform: translateX(100%); } }
+/* a skeleton hides the moment its content is drawn after it, so the two are never on screen together */
+[data-testid="stElementContainer"]:has(.ev-skel-wrap):not(:last-child) { display: none; }
+@media (prefers-reduced-motion: reduce) {
+    .ev-splash .bar i, .ev-skel > div::after { animation: none; }
+}
+
 /* small screens */
 @media (max-width: 768px) {
+    .ev-skel.kpi, .ev-skel.two { grid-template-columns: 1fr; }
     h1 { font-size: 1.5rem !important; }
     [data-testid="stMetricValue"] { font-size: 22px; }
     .block-container { padding: 68px 16px 32px; }
@@ -119,6 +158,32 @@ hr { border-color: var(--hair) !important; margin: 32px 0 !important; }
 }
 </style>
 """, unsafe_allow_html=True)
+
+# ── First-load splash ─────────────────────────────────────────────────────────
+# Shown once per browser session while the first page initialises (database connection, first queries),
+# then removed by _clear_splash() when that page has been drawn. The placeholder is created on every run
+# so the element positions below it never change between the first run and later ones.
+_splash = st.empty()
+if not st.session_state.get("_splash_shown"):
+    st.session_state["_splash_shown"] = True
+    _splash.markdown(f"""
+<div class="ev-splash" role="status" aria-live="polite">
+  <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M18 3l-9 15h7l-1 11 10-16h-7z" fill="{EMERALD}"/></svg>
+  <div class="t">EV Charging Network Analytics</div>
+  <div class="s">Connecting to the data warehouse and preparing the dashboard</div>
+  <div class="bar"><i></i></div>
+</div>""", unsafe_allow_html=True)
+
+
+def _clear_splash():
+    _splash.empty()
+
+
+def stop():
+    """st.stop() that first removes the splash (otherwise it would stay over a page that stopped early)."""
+    _clear_splash()
+    st.stop()
+
 
 # ── DB connection ─────────────────────────────────────────────────────────────
 
@@ -150,7 +215,7 @@ try:
 except Exception as e:
     # type only: the message can contain host names; never print the connection string
     st.error(f"Database connection failed ({type(e).__name__}). Check MONGO_URI in st.secrets or .env.")
-    st.stop()
+    stop()
 
 
 def run_write(action, fn):
@@ -162,6 +227,7 @@ def run_write(action, fn):
         st.error(runtime.write_error_message(action, e))
         return None
     st.cache_data.clear()
+    _warm_keys().clear()
     return out
 
 
@@ -183,14 +249,80 @@ def _read_live(fn_key, db_key, args, kwargs, _fn, _db):
     return _fn(_db, *args, **kwargs)
 
 
+@st.cache_resource(show_spinner=False)
+def _warm_keys():
+    """Reads known to be in the cache right now -> expiry (time.monotonic()). Shared by every session, like
+    st.cache_data. Only decides whether a loading skeleton is drawn; a stale entry costs a skeleton, no more."""
+    return {}
+
+
+def _cached(reader, ttl, fn, args, kwargs):
+    fn_key = f"{fn.__module__}.{fn.__qualname__}"
+    key = (ttl, fn_key, DB_KEY, repr(args), repr(sorted(kwargs.items())))
+    warm = _warm_keys()
+    if warm.get(key, 0) < time.monotonic():         # will hit the database: show the block's skeleton
+        _show_skeleton()
+    out = reader(fn_key, DB_KEY, args, kwargs, fn, db)
+    warm[key] = time.monotonic() + ttl
+    return out
+
+
 def q(fn, *args, **kwargs):
-    """Cached read (5 min): fn(db, *args, **kwargs)."""
-    return _read(f"{fn.__module__}.{fn.__qualname__}", DB_KEY, args, kwargs, fn, db)
+    """Cached read (CACHE_TTL): fn(db, *args, **kwargs)."""
+    return _cached(_read, CACHE_TTL, fn, args, kwargs)
 
 
 def q_live(fn, *args, **kwargs):
-    """Cached read (1 min) for data that moves with the live simulator."""
-    return _read_live(f"{fn.__module__}.{fn.__qualname__}", DB_KEY, args, kwargs, fn, db)
+    """Cached read (LIVE_TTL) for data that moves with the live simulator."""
+    return _cached(_read_live, LIVE_TTL, fn, args, kwargs)
+
+
+# ── Loading states ────────────────────────────────────────────────────────────
+# with loading("chart"): reserves the spot for one block. If a read inside it misses the cache, a skeleton of
+# the block's size is drawn there until the block's own elements arrive (CSS hides the skeleton as soon as
+# anything is drawn after it). Cached reads draw nothing extra, so reruns do not flash.
+_SKELETON_PX = {"kpi": 92, "chart": 450, "two": 450, "map": 480, "table": 320}
+_slots = []          # the open loading() blocks of this script run, innermost last
+
+
+def _skeleton_html(kind, n, label):
+    h = _SKELETON_PX[kind]
+    cls = "kpi" if kind == "kpi" else "two" if kind == "two" else ""
+    cells = 2 if kind == "two" else n
+    cols = min(n, 4) if kind == "kpi" else 1
+    boxes = "".join(f'<div style="height:{h}px"></div>' for _ in range(cells))
+    return (f'<div class="ev-skel-wrap" role="status" aria-label="{label}">'
+            f'<div class="ev-skel-label">{label}</div>'
+            f'<div class="ev-skel {cls}" style="--cols:{cols}">{boxes}</div></div>')
+
+
+def _show_skeleton():
+    if _slots and not _slots[-1]["shown"]:
+        slot = _slots[-1]
+        slot["shown"] = True
+        slot["ph"].markdown(_skeleton_html(slot["kind"], slot["n"], slot["label"]), unsafe_allow_html=True)
+
+
+@contextmanager
+def loading(kind="chart", label="Loading data", n=1, now=False):
+    """kind: kpi (n cards, 4 per row), chart, two (two charts side by side), map, table.
+    now=True draws the skeleton straight away (for uncached reads such as the live monitor's first draw)."""
+    slot = {"ph": st.empty(), "kind": kind, "n": n, "label": label + "…", "shown": False}
+    _slots.append(slot)
+    if now:
+        _show_skeleton()
+    try:
+        yield
+    finally:
+        _slots.pop()
+        if slot["shown"]:
+            slot["ph"].empty()
+
+
+def page_header(title, caption):
+    """Same title + caption block on every page."""
+    st.title(title)
+    st.caption(caption)
 
 
 def count(d, coll, flt):
@@ -292,6 +424,7 @@ def _footer():
       &nbsp;·&nbsp; Data: BEE India, TSSPDCL, BESCOM
     </div>
     """, unsafe_allow_html=True)
+    _clear_splash()            # the page is drawn: the first-load splash can go
 
 def guard(*collections):
     """Page guard: when a collection the page needs is missing or empty, show one helpful line and stop
@@ -310,49 +443,54 @@ def guard(*collections):
 # ═════════════════════════════════════════════════════════════════════════════
 
 if page == PAGES[0]:
-    st.title("Overview")
-    st.caption("Network totals from the data warehouse")
+    page_header("Overview", "Network totals from the data warehouse")
     guard("charging_sessions")
 
     rng = st.date_input("Date range", value=(date(2022, 1, 1), date(2024, 12, 31)),
                         min_value=date(2022, 1, 1), max_value=date(2024, 12, 31))
     if len(rng) != 2:
         st.info("Pick an end date to apply the range.")
-        st.stop()
-    kpi = q(olap.kpi_overview, datetime.combine(rng[0], dtime.min),
-                            datetime.combine(rng[1] + timedelta(days=1), dtime.min))
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Sessions",   f"{kpi.get('total_sessions', 0):,}")
-    c2.metric("Energy (kWh)", f"{kpi.get('total_energy_kwh', 0):,.0f}")
-    c3.metric("Revenue (INR)", f"{kpi.get('total_revenue_inr', 0):,.0f}")
-    c4.metric("Stations with sessions", f"{kpi.get('active_stations', 0):,}")
+        stop()
+    with loading("kpi", "Loading network totals", n=8):
+        kpi = q(olap.kpi_overview, datetime.combine(rng[0], dtime.min),
+                                datetime.combine(rng[1] + timedelta(days=1), dtime.min))
+        open_faults = q_live(count, 'charger_faults', {'resolved': False})
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Sessions",   f"{kpi.get('total_sessions', 0):,}")
+        c2.metric("Energy (kWh)", f"{kpi.get('total_energy_kwh', 0):,.0f}")
+        c3.metric("Revenue (INR)", f"{kpi.get('total_revenue_inr', 0):,.0f}")
+        c4.metric("Stations with sessions", f"{kpi.get('active_stations', 0):,}")
 
-    c5, c6, c7, c8 = st.columns(4)
-    c8.metric("Open faults", f"{q_live(count, 'charger_faults', {'resolved': False}):,}")
-    c5.metric("Failed or interrupted sessions", f"{kpi.get('total_faults', 0):,}")
-    c6.metric("Avg duration (min)",  f"{kpi.get('avg_duration_min', 0):.1f}")
-    c7.metric("Avg energy per session (kWh)", f"{kpi.get('avg_energy_kwh', 0):.2f}")
+        c5, c6, c7, c8 = st.columns(4)
+        c8.metric("Open faults", f"{open_faults:,}")
+        c5.metric("Failed or interrupted sessions", f"{kpi.get('total_faults', 0):,}")
+        c6.metric("Avg duration (min)",  f"{kpi.get('avg_duration_min', 0):.1f}")
+        c7.metric("Avg energy per session (kWh)", f"{kpi.get('avg_energy_kwh', 0):.2f}")
 
     st.divider()
     st.subheader("Imported data")
-    rc1, rc2, rc3, rc4 = st.columns(4)
-    rc1.metric("BEE stations (real)",        f"{q(count, 'stations', {'source': 'BEE_2024'}):,}")
-    rc2.metric("Hyderabad monthly records",  f"{q(count, 'analytics_summary', {'source': 'TSSPDCL_OpenCity'}):,}")
-    rc3.metric("BESCOM annual records",      f"{q(count, 'analytics_summary', {'source': {'$regex': '^BESCOM'}}):,}")
-    rc4.metric("Synthetic stations",         f"{q(count, 'stations', {'source': 'synthetic'}):,}")
+    with loading("kpi", "Loading import counts", n=4):
+        imported = [q(count, 'stations', {'source': 'BEE_2024'}),
+                    q(count, 'analytics_summary', {'source': 'TSSPDCL_OpenCity'}),
+                    q(count, 'analytics_summary', {'source': {'$regex': '^BESCOM'}}),
+                    q(count, 'stations', {'source': 'synthetic'})]
+        for col, label, n in zip(st.columns(4), ["BEE stations (real)", "Hyderabad monthly records",
+                                                 "BESCOM annual records", "Synthetic stations"], imported):
+            col.metric(label, f"{n:,}")
 
     st.divider()
     st.subheader("Sessions by city")
-    city_df = df(q(olap.city_rollup))
-    if not city_df.empty:
-        city_df = city_df.rename(columns={"_id": "city"})
-        fig = px.bar(city_df, x="city", y="sessions",
-                     labels={"sessions": "Sessions", "energy_kwh": "Energy (kWh)"},
-                     title="Completed sessions per city")
-        fig.update_layout(**_chart_layout())
-        _plot(fig)
-    else:
-        st.warning("No session data found. Run the data generator first.")
+    with loading("chart", "Loading sessions by city"):
+        city_df = df(q(olap.city_rollup))
+        if not city_df.empty:
+            city_df = city_df.rename(columns={"_id": "city"})
+            fig = px.bar(city_df, x="city", y="sessions",
+                         labels={"sessions": "Sessions", "energy_kwh": "Energy (kWh)"},
+                         title="Completed sessions per city")
+            fig.update_layout(**_chart_layout())
+            _plot(fig)
+        else:
+            st.warning("No session data found. Run the data generator first.")
 
     _footer()
 
@@ -362,98 +500,102 @@ if page == PAGES[0]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[1]:
-    st.title("Time analytics")
-    st.caption("Charging session patterns over time")
+    page_header("Time analytics", "Charging session patterns over time")
     guard("charging_sessions")
     tab1, tab2, tab3, tab4, tab5 = st.tabs(["Hourly", "Daily", "Monthly", "7-day rolling", "Drill-down"])
 
     with tab5:
-        st.caption("OLAP drill-down: year, then month, then day, then hour")
-        d1, d2, d3 = st.columns(3)
-        year = d1.selectbox("Year", [2022, 2023, 2024], index=2)
-        month = d2.selectbox("Month", ["All"] + list(range(1, 13)))
-        day = None
-        if month != "All":
-            day = d3.selectbox("Day", ["All"] + list(range(1, monthrange(year, month)[1] + 1)))
-        m = None if month == "All" else month
-        dd = None if day in (None, "All") else day
-        level = "month" if m is None else "day" if dd is None else "hour"
-        rows = df(q(olap.drill_down, year, m, dd))
-        if not rows.empty:
-            rows["period"] = pd.to_datetime(rows["_id"])
-            fig = px.bar(rows, x="period", y="sessions",
-                         title=f"Sessions per {level}" + (f" in {year}" if m is None else f" in {year}-{m:02d}"
-                                                          + ("" if dd is None else f"-{dd:02d}")))
-            fig.update_layout(**_chart_layout())
-            _plot(fig)
-            st.dataframe(rows.drop(columns=["_id"]), width="stretch")
-        else:
-            st.info("No sessions in this period.")
+        with loading("chart", "Loading drill-down"):
+            st.caption("OLAP drill-down: year, then month, then day, then hour")
+            d1, d2, d3 = st.columns(3)
+            year = d1.selectbox("Year", [2022, 2023, 2024], index=2)
+            month = d2.selectbox("Month", ["All"] + list(range(1, 13)))
+            day = None
+            if month != "All":
+                day = d3.selectbox("Day", ["All"] + list(range(1, monthrange(year, month)[1] + 1)))
+            m = None if month == "All" else month
+            dd = None if day in (None, "All") else day
+            level = "month" if m is None else "day" if dd is None else "hour"
+            rows = df(q(olap.drill_down, year, m, dd))
+            if not rows.empty:
+                rows["period"] = pd.to_datetime(rows["_id"])
+                fig = px.bar(rows, x="period", y="sessions",
+                             title=f"Sessions per {level}" + (f" in {year}" if m is None else f" in {year}-{m:02d}"
+                                                              + ("" if dd is None else f"-{dd:02d}")))
+                fig.update_layout(**_chart_layout())
+                _plot(fig)
+                st.dataframe(rows.drop(columns=["_id"]), width="stretch")
+            else:
+                st.info("No sessions in this period.")
 
     with tab1:
-        data = df(q(olap.sessions_by_hour))
-        if not data.empty:
-            data["hour"] = data["_id"].apply(lambda x: x["hour"])
-            fig = px.bar(data, x="hour", y="sessions",
-                         labels={"hour": "Hour of day", "sessions": "Sessions"},
-                         title="Sessions by hour of day (peak hours highlighted)")
-            peak = {8, 9, 10, 18, 19, 20, 21, 22}     # same rule as dim_time.is_peak_hour
-            fig.update_traces(marker_color=[CORAL if h in peak else EMERALD for h in data["hour"]])
-            fig.update_layout(**_chart_layout())
-            _plot(fig)
-        else:
-            st.info("No hourly data available.")
+        with loading("chart", "Loading hourly sessions"):
+            data = df(q(olap.sessions_by_hour))
+            if not data.empty:
+                data["hour"] = data["_id"].apply(lambda x: x["hour"])
+                fig = px.bar(data, x="hour", y="sessions",
+                             labels={"hour": "Hour of day", "sessions": "Sessions"},
+                             title="Sessions by hour of day (peak hours highlighted)")
+                peak = {8, 9, 10, 18, 19, 20, 21, 22}     # same rule as dim_time.is_peak_hour
+                fig.update_traces(marker_color=[CORAL if h in peak else EMERALD for h in data["hour"]])
+                fig.update_layout(**_chart_layout())
+                _plot(fig)
+            else:
+                st.info("No hourly data available.")
 
     with tab2:
-        data = df(q(olap.sessions_by_day))
-        if not data.empty:
-            data["date"] = pd.to_datetime(data["_id"])
-            data = data.sort_values("date")
-            fig = px.line(data, x="date", y="sessions",
-                          labels={"date": "Date", "sessions": "Sessions"},
-                          title="Daily session count")
-            fig.update_traces(line_color=EMERALD)
-            fig.update_layout(**_chart_layout())
-            _plot(fig)
-            fig2 = px.area(data, x="date", y="energy_kwh",
-                           labels={"date": "Date", "energy_kwh": "Energy (kWh)"},
-                           title="Daily energy dispensed (kWh)")
-            fig2.update_traces(fillcolor="rgba(26,123,107,0.14)", line_color=EMERALD)
-            fig2.update_layout(**_chart_layout())
-            _plot(fig2)
-        else:
-            st.info("No daily data available.")
+        with loading("chart", "Loading daily sessions", n=2):
+            data = df(q(olap.sessions_by_day))
+            if not data.empty:
+                data["date"] = pd.to_datetime(data["_id"])
+                data = data.sort_values("date")
+                fig = px.line(data, x="date", y="sessions",
+                              labels={"date": "Date", "sessions": "Sessions"},
+                              title="Daily session count")
+                fig.update_traces(line_color=EMERALD)
+                fig.update_layout(**_chart_layout())
+                _plot(fig)
+                fig2 = px.area(data, x="date", y="energy_kwh",
+                               labels={"date": "Date", "energy_kwh": "Energy (kWh)"},
+                               title="Daily energy dispensed (kWh)")
+                fig2.update_traces(fillcolor="rgba(26,123,107,0.14)", line_color=EMERALD)
+                fig2.update_layout(**_chart_layout())
+                _plot(fig2)
+            else:
+                st.info("No daily data available.")
 
     with tab3:
-        data = df(q(olap.sessions_by_month))
-        if not data.empty:
-            data["month"] = data["_id"].apply(lambda x: f"{x['year']}-{x['month']:02d}")
-            fig = px.bar(data.sort_values("month"), x="month",
-                         y=["sessions", "revenue_inr"], barmode="group",
-                         labels={"month": "Month", "value": "Value"},
-                         title="Monthly sessions and revenue")
-            fig.update_layout(**_chart_layout())
-            _plot(fig)
-        else:
-            st.info("No monthly data available.")
+        with loading("chart", "Loading monthly totals"):
+            data = df(q(olap.sessions_by_month))
+            if not data.empty:
+                data["month"] = data["_id"].apply(lambda x: f"{x['year']}-{x['month']:02d}")
+                fig = px.bar(data.sort_values("month"), x="month",
+                             y=["sessions", "revenue_inr"], barmode="group",
+                             labels={"month": "Month", "value": "Value"},
+                             title="Monthly sessions and revenue")
+                fig.update_layout(**_chart_layout())
+                _plot(fig)
+            else:
+                st.info("No monthly data available.")
 
     with tab4:
-        data = df(q(olap.window_7day_avg))
-        if not data.empty:
-            data["date"] = pd.to_datetime(data["_id"])
-            fig = go.Figure()
-            fig.add_trace(go.Bar(x=data["date"], y=data["daily_revenue"],
-                                 name="Daily revenue",
-                                 marker_color=EMERALD_XL))
-            fig.add_trace(go.Scatter(x=data["date"], y=data["rolling_7d_revenue"],
-                                     name="7-day rolling average",
-                                     line=dict(color=EMERALD_DK, width=2)))
-            fig.update_layout(title="Revenue: daily vs 7-day rolling average",
-                              xaxis_title="Date", yaxis_title="Revenue (INR)",
-                              **_chart_layout())
-            _plot(fig)
-        else:
-            st.info("No rolling average data available.")
+        with loading("chart", "Loading rolling average"):
+            data = df(q(olap.window_7day_avg))
+            if not data.empty:
+                data["date"] = pd.to_datetime(data["_id"])
+                fig = go.Figure()
+                fig.add_trace(go.Bar(x=data["date"], y=data["daily_revenue"],
+                                     name="Daily revenue",
+                                     marker_color=EMERALD_XL))
+                fig.add_trace(go.Scatter(x=data["date"], y=data["rolling_7d_revenue"],
+                                         name="7-day rolling average",
+                                         line=dict(color=EMERALD_DK, width=2)))
+                fig.update_layout(title="Revenue: daily vs 7-day rolling average",
+                                  xaxis_title="Date", yaxis_title="Revenue (INR)",
+                                  **_chart_layout())
+                _plot(fig)
+            else:
+                st.info("No rolling average data available.")
 
     _footer()
 
@@ -463,36 +605,36 @@ elif page == PAGES[1]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[2]:
-    st.title("Peak load")
-    st.caption("Sessions and energy by weekday and hour")
+    page_header("Peak load", "Sessions and energy by weekday and hour")
     guard("charging_sessions")
-    data = df(q(olap.peak_heatmap))
-    if not data.empty:
-        data["weekday"] = data["_id"].apply(lambda x: x["weekday"])
-        data["hour"]    = data["_id"].apply(lambda x: x["hour"])
-        DAY   = {1: "Sun", 2: "Mon", 3: "Tue", 4: "Wed", 5: "Thu", 6: "Fri", 7: "Sat"}
-        ORDER = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        data["day"] = data["weekday"].map(DAY)
+    with loading("chart", "Loading weekday x hour load"):
+        data = df(q(olap.peak_heatmap))
+        if not data.empty:
+            data["weekday"] = data["_id"].apply(lambda x: x["weekday"])
+            data["hour"]    = data["_id"].apply(lambda x: x["hour"])
+            DAY   = {1: "Sun", 2: "Mon", 3: "Tue", 4: "Wed", 5: "Thu", 6: "Fri", 7: "Sat"}
+            ORDER = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            data["day"] = data["weekday"].map(DAY)
 
-        pivot = data.pivot_table(index="day", columns="hour",
-                                  values="sessions", aggfunc="sum").fillna(0)
-        pivot = pivot.reindex([d for d in ORDER if d in pivot.index])
-        fig = px.imshow(pivot,
-                        labels=dict(x="Hour", y="Day", color="Sessions"),
-                        title="Sessions: Weekday vs Hour", aspect="auto")
-        fig.update_layout(**_chart_layout())
-        _plot(fig)
+            pivot = data.pivot_table(index="day", columns="hour",
+                                      values="sessions", aggfunc="sum").fillna(0)
+            pivot = pivot.reindex([d for d in ORDER if d in pivot.index])
+            fig = px.imshow(pivot,
+                            labels=dict(x="Hour", y="Day", color="Sessions"),
+                            title="Sessions: Weekday vs Hour", aspect="auto")
+            fig.update_layout(**_chart_layout())
+            _plot(fig)
 
-        pivot_e = data.pivot_table(index="day", columns="hour",
-                                    values="energy_kwh", aggfunc="sum").fillna(0)
-        pivot_e = pivot_e.reindex([d for d in ORDER if d in pivot_e.index])
-        fig2 = px.imshow(pivot_e,
-                         labels=dict(x="Hour", y="Day", color="kWh"),
-                         title="Energy (kWh): Weekday vs Hour", aspect="auto")
-        fig2.update_layout(**_chart_layout())
-        _plot(fig2)
-    else:
-        st.warning("No peak load data available.")
+            pivot_e = data.pivot_table(index="day", columns="hour",
+                                        values="energy_kwh", aggfunc="sum").fillna(0)
+            pivot_e = pivot_e.reindex([d for d in ORDER if d in pivot_e.index])
+            fig2 = px.imshow(pivot_e,
+                             labels=dict(x="Hour", y="Day", color="kWh"),
+                             title="Energy (kWh): Weekday vs Hour", aspect="auto")
+            fig2.update_layout(**_chart_layout())
+            _plot(fig2)
+        else:
+            st.warning("No peak load data available.")
 
     _footer()
 
@@ -502,50 +644,51 @@ elif page == PAGES[2]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[3]:
-    st.title("Station utilization")
-    st.caption("Top performing stations by sessions and revenue")
+    page_header("Station utilization", "Top performing stations by sessions and revenue")
     guard("charging_sessions")
     limit = st.slider("Number of stations to show", 5, 50, 20)
     f1, f2, f3 = st.columns(3)
     sel_cities = f1.multiselect("City (slice/dice)", q(distinct, "charging_sessions", "station_city"))
     sel_types = f2.multiselect("Connector type", q(distinct, "charging_sessions", "connector_type"))
     wk = f3.radio("Days", ["All", "Weekend", "Weekday"], horizontal=True)
-    data = df(q(olap.station_utilization, limit=limit, cities=sel_cities, connector_types=sel_types,
-                                       weekend={"All": None, "Weekend": True, "Weekday": False}[wk]))
+    with loading("two", "Loading top stations"):
+        data = df(q(olap.station_utilization, limit=limit, cities=sel_cities, connector_types=sel_types,
+                                           weekend={"All": None, "Weekend": True, "Weekday": False}[wk]))
 
-    if not data.empty:
-        st.download_button("Download CSV", data.drop(columns=["_id"]).to_csv(index=False),
-                           file_name="station_utilization.csv", mime="text/csv")
-        data["label"] = data.apply(
-            lambda r: r.get("station_name") or str(r["_id"]), axis=1)
-        col1, col2 = st.columns(2)
-        with col1:
-            fig = px.bar(data, x="sessions", y="label", orientation="h",
-                         labels={"sessions": "Sessions", "label": "Station"},
-                         title=f"Top {limit} Stations by Sessions")
-            fig.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
-            _plot(fig)
-        with col2:
-            fig2 = px.bar(data, x="revenue_inr", y="label", orientation="h",
-                          labels={"revenue_inr": "Revenue (INR)", "label": "Station"},
-                          title=f"Top {limit} Stations by Revenue")
-            fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
-            _plot(fig2)
-    else:
-        st.warning("No station utilization data available.")
+        if not data.empty:
+            st.download_button("Download CSV", data.drop(columns=["_id"]).to_csv(index=False),
+                               file_name="station_utilization.csv", mime="text/csv")
+            data["label"] = data.apply(
+                lambda r: r.get("station_name") or str(r["_id"]), axis=1)
+            col1, col2 = st.columns(2)
+            with col1:
+                fig = px.bar(data, x="sessions", y="label", orientation="h",
+                             labels={"sessions": "Sessions", "label": "Station"},
+                             title=f"Top {limit} Stations by Sessions")
+                fig.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
+                _plot(fig)
+            with col2:
+                fig2 = px.bar(data, x="revenue_inr", y="label", orientation="h",
+                              labels={"revenue_inr": "Revenue (INR)", "label": "Station"},
+                              title=f"Top {limit} Stations by Revenue")
+                fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
+                _plot(fig2)
+        else:
+            st.warning("No station utilization data available.")
 
     st.divider()
     st.subheader("Connector type breakdown")
-    cdata = df(q(olap.connector_type_breakdown))
-    if not cdata.empty:
-        cdata = cdata.rename(columns={"_id": "type"})
-        cdata = cdata.sort_values("sessions")
-        fig3 = px.bar(cdata, x="sessions", y="type", orientation="h",
-                      labels={"sessions": "Sessions", "type": ""}, title="Sessions by connector type")
-        fig3.update_layout(**_chart_layout())
-        _plot(fig3)
-    else:
-        st.info("No connector type data available.")
+    with loading("chart", "Loading connector types"):
+        cdata = df(q(olap.connector_type_breakdown))
+        if not cdata.empty:
+            cdata = cdata.rename(columns={"_id": "type"})
+            cdata = cdata.sort_values("sessions")
+            fig3 = px.bar(cdata, x="sessions", y="type", orientation="h",
+                          labels={"sessions": "Sessions", "type": ""}, title="Sessions by connector type")
+            fig3.update_layout(**_chart_layout())
+            _plot(fig3)
+        else:
+            st.info("No connector type data available.")
 
     _footer()
 
@@ -555,8 +698,7 @@ elif page == PAGES[3]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[4]:
-    st.title("Geospatial map")
-    st.caption("Real BEE India charging station locations. Use the +/- buttons to zoom and drag to pan.")
+    page_header("Geospatial map", "Real BEE India charging station locations. Use the +/- buttons to zoom and drag to pan.")
     guard("stations")
 
     state_filter = st.selectbox("Filter by state", ["All"] + [
@@ -566,63 +708,64 @@ elif page == PAGES[4]:
     ])
     colour_by = st.radio("Colour stations by", ["Status", "Utilization (synthetic stations)"], horizontal=True)
     util_mode = colour_by.startswith("Util")
-    stations = [] if util_mode else q(spatial.all_stations_geo,
-                                      state=None if state_filter == "All" else state_filter)
+    with loading("map", "Loading station map"):
+        stations = [] if util_mode else q(spatial.all_stations_geo,
+                                          state=None if state_filter == "All" else state_filter)
 
-    if util_mode:
-        util = df(q(olap.station_utilization_pct)).rename(columns={"_id": "station_id"})
-        if not util.empty:
-            util["station_id"] = util["station_id"].astype(str)
-        locs = {} if util.empty else q(station_points, tuple(sorted(util["station_id"])))
-        if locs:                             # keep only stations that still exist and have coordinates
-            util = util[util["station_id"].isin(locs)].copy()
-    if util_mode and not locs:
-        st.info("No charging sessions with station locations yet, so there is no utilization to map.")
-    elif util_mode:
-        util["lat"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][1])
-        util["lon"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][0])
-        util["name"] = util["station_id"].map(lambda i: locs[i].get("name", ""))
-        fig = px.scatter_map(util, lat="lat", lon="lon", color="utilization_pct", range_color=(0, 100),
-                                hover_name="name", hover_data={"city": True, "sessions": True, "class": True,
-                                                               "lat": False, "lon": False},
-                                map_style=MAP_STYLE, color_continuous_scale=MAP_SEQ, **MAP_VIEW,
-                                title="Station utilization (% of busiest station in the same city)")
-        fig.update_layout(**MAP_LAYOUT)
-        _plot(fig, config=MAP_CONFIG)
-    elif stations:
-        sdf = pd.DataFrame([{
-            "name":       s.get("name", ""),
-            "city":       s.get("city", ""),
-            "state":      s.get("state", ""),
-            "operator":   s.get("operator", ""),
-            "status":     s.get("status", "active"),
-            "max_kw":     s.get("max_power_kw"),
-            "connectors": s.get("total_connectors"),
-            "lat": s["location"]["coordinates"][1],
-            "lon": s["location"]["coordinates"][0],
-        } for s in stations if s.get("location")])
-
-        sdf = sdf.dropna(subset=["lat", "lon"])
-        if not sdf.empty:
-            fig = px.scatter_map(
-                sdf,
-                lat="lat", lon="lon", color="status",
-                size_max=14,
-                hover_name="name",
-                hover_data={"city": True, "operator": True, "max_kw": True,
-                            "connectors": True, "lat": False, "lon": False},
-                color_discrete_map={"active": EMERALD, "inactive": GREYGREEN,
-                                    "maintenance": CORAL},
-                map_style=MAP_STYLE, **MAP_VIEW,
-                title=f"EV Charging Stations — {state_filter}",
-            )
+        if util_mode:
+            util = df(q(olap.station_utilization_pct)).rename(columns={"_id": "station_id"})
+            if not util.empty:
+                util["station_id"] = util["station_id"].astype(str)
+            locs = {} if util.empty else q(station_points, tuple(sorted(util["station_id"])))
+            if locs:                             # keep only stations that still exist and have coordinates
+                util = util[util["station_id"].isin(locs)].copy()
+        if util_mode and not locs:
+            st.info("No charging sessions with station locations yet, so there is no utilization to map.")
+        elif util_mode:
+            util["lat"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][1])
+            util["lon"] = util["station_id"].map(lambda i: locs[i]["location"]["coordinates"][0])
+            util["name"] = util["station_id"].map(lambda i: locs[i].get("name", ""))
+            fig = px.scatter_map(util, lat="lat", lon="lon", color="utilization_pct", range_color=(0, 100),
+                                    hover_name="name", hover_data={"city": True, "sessions": True, "class": True,
+                                                                   "lat": False, "lon": False},
+                                    map_style=MAP_STYLE, color_continuous_scale=MAP_SEQ, **MAP_VIEW,
+                                    title="Station utilization (% of busiest station in the same city)")
             fig.update_layout(**MAP_LAYOUT)
             _plot(fig, config=MAP_CONFIG)
-            st.caption(f"{len(sdf):,} stations shown.")
+        elif stations:
+            sdf = pd.DataFrame([{
+                "name":       s.get("name", ""),
+                "city":       s.get("city", ""),
+                "state":      s.get("state", ""),
+                "operator":   s.get("operator", ""),
+                "status":     s.get("status", "active"),
+                "max_kw":     s.get("max_power_kw"),
+                "connectors": s.get("total_connectors"),
+                "lat": s["location"]["coordinates"][1],
+                "lon": s["location"]["coordinates"][0],
+            } for s in stations if s.get("location")])
+
+            sdf = sdf.dropna(subset=["lat", "lon"])
+            if not sdf.empty:
+                fig = px.scatter_map(
+                    sdf,
+                    lat="lat", lon="lon", color="status",
+                    size_max=14,
+                    hover_name="name",
+                    hover_data={"city": True, "operator": True, "max_kw": True,
+                                "connectors": True, "lat": False, "lon": False},
+                    color_discrete_map={"active": EMERALD, "inactive": GREYGREEN,
+                                        "maintenance": CORAL},
+                    map_style=MAP_STYLE, **MAP_VIEW,
+                    title=f"EV Charging Stations — {state_filter}",
+                )
+                fig.update_layout(**MAP_LAYOUT)
+                _plot(fig, config=MAP_CONFIG)
+                st.caption(f"{len(sdf):,} stations shown.")
+            else:
+                st.warning("No valid station coordinates found for this filter.")
         else:
-            st.warning("No valid station coordinates found for this filter.")
-    else:
-        st.error("No station data in the database. Run: python -m ingestion.ingest_real --bee-only")
+            st.error("No station data in the database. Run: python -m ingestion.ingest_real --bee-only")
 
     st.divider()
     st.subheader("Find nearest available charger")
@@ -669,40 +812,40 @@ elif page == PAGES[4]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[5]:
-    st.title("Fault monitoring")
-    st.caption("Active charger faults detected by the database scan pipeline")
+    page_header("Fault monitoring", "Active charger faults detected by the database scan pipeline")
 
-    col1, col2 = st.columns([2, 1])
+    with loading("table", "Loading faults"):
+        col1, col2 = st.columns([2, 1])
 
-    with col1:
-        open_f = df(q_live(fault_detection.open_faults, limit=200))
-        if not open_f.empty:
-            open_f["detected_at"] = pd.to_datetime(open_f["detected_at"])
-            st.subheader(f"Open faults: {len(open_f)}")
-            display_cols = [c for c in ["detected_at", "station_name", "city",
-                                         "connector_type", "power_kw", "fault_type"]
-                            if c in open_f.columns]
-            st.dataframe(open_f[display_cols], width="stretch", hide_index=True)
-        else:
-            st.success("All systems operational — no open faults.")
+        with col1:
+            open_f = df(q_live(fault_detection.open_faults, limit=200))
+            if not open_f.empty:
+                open_f["detected_at"] = pd.to_datetime(open_f["detected_at"])
+                st.subheader(f"Open faults: {len(open_f)}")
+                display_cols = [c for c in ["detected_at", "station_name", "city",
+                                             "connector_type", "power_kw", "fault_type"]
+                                if c in open_f.columns]
+                st.dataframe(open_f[display_cols], width="stretch", hide_index=True)
+            else:
+                st.success("All systems operational — no open faults.")
 
-    with col2:
-        summary = df(q_live(fault_detection.fault_summary))
-        if not summary.empty:
-            summary["city"]     = summary["_id"].apply(lambda x: x.get("city", "Unknown"))
-            summary["type"]     = summary["_id"].apply(lambda x: x.get("fault_type", "Unknown"))
-            summary["resolved"] = summary["_id"].apply(lambda x: x.get("resolved", False))
-            open_summary = summary[~summary["resolved"]]
-            # nothing open: chart the fault history instead of a second "no open faults" message
-            shown = open_summary if not open_summary.empty else summary
-            fig = px.bar(shown.groupby(["city", "type"], as_index=False)["count"].sum(), x="city", y="count",
-                         color="type", title="Open faults by city" if not open_summary.empty
-                         else "Recorded faults by city (all resolved)",
-                         labels={"count": "Faults", "city": "", "type": "Fault type"},
-                         color_discrete_sequence=[CORAL, EMERALD, GREYGREEN] if not open_summary.empty
-                         else [EMERALD, EMERALD_LT, GREYGREEN])   # coral only for faults that are open now
-            fig.update_layout(**_chart_layout())
-            _plot(fig)
+        with col2:
+            summary = df(q_live(fault_detection.fault_summary))
+            if not summary.empty:
+                summary["city"]     = summary["_id"].apply(lambda x: x.get("city", "Unknown"))
+                summary["type"]     = summary["_id"].apply(lambda x: x.get("fault_type", "Unknown"))
+                summary["resolved"] = summary["_id"].apply(lambda x: x.get("resolved", False))
+                open_summary = summary[~summary["resolved"]]
+                # nothing open: chart the fault history instead of a second "no open faults" message
+                shown = open_summary if not open_summary.empty else summary
+                fig = px.bar(shown.groupby(["city", "type"], as_index=False)["count"].sum(), x="city", y="count",
+                             color="type", title="Open faults by city" if not open_summary.empty
+                             else "Recorded faults by city (all resolved)",
+                             labels={"count": "Faults", "city": "", "type": "Fault type"},
+                             color_discrete_sequence=[CORAL, EMERALD, GREYGREEN] if not open_summary.empty
+                             else [EMERALD, EMERALD_LT, GREYGREEN])   # coral only for faults that are open now
+                fig.update_layout(**_chart_layout())
+                _plot(fig)
 
     st.divider()
     flash()
@@ -724,27 +867,27 @@ elif page == PAGES[5]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[6]:
-    st.title("Query performance")
-    st.caption("explain(executionStats) benchmarks: collection scan vs index")
+    page_header("Query performance", "explain(executionStats) benchmarks: collection scan vs index")
 
     st.subheader("Optimisation experiment (A baseline, B indexes, C time-series, D materialized view)")
     perf_csv = os.path.join(os.path.dirname(__file__), "..", "report", "results", "perf_results.csv")
-    ts_ok = q(timeseries_available)
-    if os.path.exists(perf_csv):
-        pr = pd.read_csv(perf_csv)
-        st.caption("Measured by scripts/run_experiment.py on the development machine (local MongoDB).")
-        if not ts_ok:                       # e.g. Atlas free tier: no time-series collection here
-            pr = pr[pr["config"] != "C"]
-            st.info(f"Config C (time-series collection): {NOT_AVAILABLE}.")
-        st.dataframe(pr, width="stretch")
-        figp = px.bar(pr, x="query", y="exec_ms", color="config", barmode="group", log_y=True,
-                      color_discrete_map={"A": GREYGREEN, "B": EMERALD_LT, "C": EMERALD, "D": EMERALD_DK, "V": TEXT2},
-                      labels={"exec_ms": "execution time (ms, log scale)"}, title="Query time by configuration")
-        figp.update_yaxes(dtick=1)           # log axis: label powers of ten only, no minor-tick digits
-        figp.update_layout(**_chart_layout())
-        _plot(figp)
-    else:
-        st.info("No results yet. Run: python scripts/run_experiment.py")
+    with loading("table", "Loading experiment results"):
+        ts_ok = q(timeseries_available)
+        if os.path.exists(perf_csv):
+            pr = pd.read_csv(perf_csv)
+            st.caption("Measured by scripts/run_experiment.py on the development machine (local MongoDB).")
+            if not ts_ok:                       # e.g. Atlas free tier: no time-series collection here
+                pr = pr[pr["config"] != "C"]
+                st.info(f"Config C (time-series collection): {NOT_AVAILABLE}.")
+            st.dataframe(pr, width="stretch")
+            figp = px.bar(pr, x="query", y="exec_ms", color="config", barmode="group", log_y=True,
+                          color_discrete_map={"A": GREYGREEN, "B": EMERALD_LT, "C": EMERALD, "D": EMERALD_DK, "V": TEXT2},
+                          labels={"exec_ms": "execution time (ms, log scale)"}, title="Query time by configuration")
+            figp.update_yaxes(dtick=1)           # log axis: label powers of ten only, no minor-tick digits
+            figp.update_layout(**_chart_layout())
+            _plot(figp)
+        else:
+            st.info("No results yet. Run: python scripts/run_experiment.py")
     st.divider()
 
     if st.button("Run performance benchmarks"):
@@ -796,51 +939,52 @@ elif page == PAGES[6]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[7]:
-    st.title("Real consumption")
-    st.caption("Open data: TSSPDCL (Hyderabad EV-charging electricity category) and BESCOM (Bengaluru annual)")
+    page_header("Real consumption", "Open data: TSSPDCL (Hyderabad EV-charging electricity category) and BESCOM (Bengaluru annual)")
     guard("analytics_summary")
-    hyd = df(q(aggregate, "analytics_summary", [
-        {"$match": {"source": "TSSPDCL_OpenCity"}},
-        {"$group": {"_id": "$period", "units_kwh": {"$sum": "$units_kwh"},
-                    "services": {"$sum": "$billed_services"}, "locations": {"$sum": 1}}},
-        {"$sort": {"_id": 1}}]))
-    st.subheader("Hyderabad (TSSPDCL): monthly consumption of EV charging connections")
-    if hyd.empty:
-        st.warning("No TSSPDCL data. Run: python -m ingestion.ingest_real --consumption-only")
-    else:
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Total units (kWh)", f"{hyd['units_kwh'].sum():,.0f}")
-        m2.metric("Months covered", f"{len(hyd)}")
-        m3.metric("Records", f"{int(hyd['locations'].sum()):,}")
-        fig = px.line(hyd, x="_id", y="units_kwh", markers=True,
-                      labels={"_id": "Month", "units_kwh": "Units (kWh)"}, title="Monthly units consumed")
-        fig.update_traces(line_color=EMERALD)
-        fig.update_layout(**_chart_layout())
-        _plot(fig)
-        circ = df(q(aggregate, "analytics_summary", [
+    with loading("kpi", "Loading Hyderabad consumption", n=3):
+        hyd = df(q(aggregate, "analytics_summary", [
             {"$match": {"source": "TSSPDCL_OpenCity"}},
-            {"$group": {"_id": "$circle", "units_kwh": {"$sum": "$units_kwh"}}},
-            {"$sort": {"units_kwh": -1}}, {"$limit": 15}]))
-        fig2 = px.bar(circ, x="units_kwh", y="_id", orientation="h",
-                      labels={"_id": "Circle", "units_kwh": "Units (kWh)"}, title="Top circles by units")
-        fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
-        _plot(fig2)
+            {"$group": {"_id": "$period", "units_kwh": {"$sum": "$units_kwh"},
+                        "services": {"$sum": "$billed_services"}, "locations": {"$sum": 1}}},
+            {"$sort": {"_id": 1}}]))
+        st.subheader("Hyderabad (TSSPDCL): monthly consumption of EV charging connections")
+        if hyd.empty:
+            st.warning("No TSSPDCL data. Run: python -m ingestion.ingest_real --consumption-only")
+        else:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total units (kWh)", f"{hyd['units_kwh'].sum():,.0f}")
+            m2.metric("Months covered", f"{len(hyd)}")
+            m3.metric("Records", f"{int(hyd['locations'].sum()):,}")
+            fig = px.line(hyd, x="_id", y="units_kwh", markers=True,
+                          labels={"_id": "Month", "units_kwh": "Units (kWh)"}, title="Monthly units consumed")
+            fig.update_traces(line_color=EMERALD)
+            fig.update_layout(**_chart_layout())
+            _plot(fig)
+            circ = df(q(aggregate, "analytics_summary", [
+                {"$match": {"source": "TSSPDCL_OpenCity"}},
+                {"$group": {"_id": "$circle", "units_kwh": {"$sum": "$units_kwh"}}},
+                {"$sort": {"units_kwh": -1}}, {"$limit": 15}]))
+            fig2 = px.bar(circ, x="units_kwh", y="_id", orientation="h",
+                          labels={"_id": "Circle", "units_kwh": "Units (kWh)"}, title="Top circles by units")
+            fig2.update_layout(yaxis=dict(autorange="reversed"), **_chart_layout())
+            _plot(fig2)
 
     st.divider()
     st.subheader("Bengaluru (BESCOM): annual EV-charging consumption")
-    bes = df(q(find, "analytics_summary", {"source": {"$regex": "^BESCOM"}}, {"_id": 0}, ("fiscal_year", 1)))
-    if bes.empty or not {"fiscal_year", "ht_units_kwh", "lt_units_kwh"} <= set(bes.columns):
-        st.warning("No BESCOM data. Run: python -m ingestion.ingest_real --consumption-only")
-    else:
-        long = bes.melt(id_vars="fiscal_year", value_vars=["ht_units_kwh", "lt_units_kwh"],
-                        var_name="tariff", value_name="units_kwh")
-        fig3 = px.bar(long, x="fiscal_year", y="units_kwh", color="tariff", barmode="group",
-                      labels={"fiscal_year": "Fiscal year", "units_kwh": "Units (kWh)"},
-                      title="HT vs LT units by fiscal year")
-        fig3.update_layout(**_chart_layout())
-        _plot(fig3)
-        st.dataframe(bes.drop(columns=[c for c in ("period_date", "source", "data_grain") if c in bes.columns]),
-                     width="stretch")
+    with loading("chart", "Loading Bengaluru consumption"):
+        bes = df(q(find, "analytics_summary", {"source": {"$regex": "^BESCOM"}}, {"_id": 0}, ("fiscal_year", 1)))
+        if bes.empty or not {"fiscal_year", "ht_units_kwh", "lt_units_kwh"} <= set(bes.columns):
+            st.warning("No BESCOM data. Run: python -m ingestion.ingest_real --consumption-only")
+        else:
+            long = bes.melt(id_vars="fiscal_year", value_vars=["ht_units_kwh", "lt_units_kwh"],
+                            var_name="tariff", value_name="units_kwh")
+            fig3 = px.bar(long, x="fiscal_year", y="units_kwh", color="tariff", barmode="group",
+                          labels={"fiscal_year": "Fiscal year", "units_kwh": "Units (kWh)"},
+                          title="HT vs LT units by fiscal year")
+            fig3.update_layout(**_chart_layout())
+            _plot(fig3)
+            st.dataframe(bes.drop(columns=[c for c in ("period_date", "source", "data_grain") if c in bes.columns]),
+                         width="stretch")
     _footer()
 
 
@@ -849,35 +993,36 @@ elif page == PAGES[7]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[8]:
-    st.title("Live monitor")
-    st.caption("Auto-refreshing view of new sessions and faults. Generate traffic with "
+    page_header("Live monitor", "Auto-refreshing view of new sessions and faults. Generate traffic with "
                "`python scripts/simulate_live.py --rate 0.5 --duration 120`.")
     auto = st.toggle("Auto-refresh every 5 s", value=True)
 
     @st.fragment(run_every=5 if auto else None)
     def live_panel():
-        s = live_sim.live_stats(db)
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Sessions in last hour", f"{s['sessions_last_hour']:,}")
-        k2.metric("Open faults", f"{s['open_faults']:,}")
-        k3.metric("Stations in maintenance", f"{s['stations_in_maintenance']:,}")
-        k4.metric("Simulated sessions", f"{s['simulated_sessions']:,}")
-        faults = df(fault_detection.open_faults(db, limit=20))
-        if faults.empty:
-            st.success("No open faults.")
-        else:
-            st.error(f"{len(faults)} open fault(s): 3+ failed/interrupted sessions on a connector within 24 h.")
-            cols = [c for c in ["detected_at", "station_name", "city", "connector_type", "fault_type"] if c in faults]
-            st.dataframe(faults[cols], width="stretch")
-        st.subheader("Newest sessions")
-        newest = df(live_sim.newest_sessions(db, 15))
-        if newest.empty:
-            st.info("No sessions yet.")
-        else:
-            st.dataframe(newest, width="stretch")
-        if s["sessions_last_hour"] == 0:
-            st.info("Nothing in the last hour. Start the simulator to see live updates.")
-        st.caption(f"Refreshed {live_sim.utcnow():%H:%M:%S} UTC")
+        with loading("kpi", "Loading live data", n=4, now=not st.session_state.get("_live_drawn")):
+            s = live_sim.live_stats(db)
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Sessions in last hour", f"{s['sessions_last_hour']:,}")
+            k2.metric("Open faults", f"{s['open_faults']:,}")
+            k3.metric("Stations in maintenance", f"{s['stations_in_maintenance']:,}")
+            k4.metric("Simulated sessions", f"{s['simulated_sessions']:,}")
+            faults = df(fault_detection.open_faults(db, limit=20))
+            if faults.empty:
+                st.success("No open faults.")
+            else:
+                st.error(f"{len(faults)} open fault(s): 3+ failed/interrupted sessions on a connector within 24 h.")
+                cols = [c for c in ["detected_at", "station_name", "city", "connector_type", "fault_type"] if c in faults]
+                st.dataframe(faults[cols], width="stretch")
+            st.subheader("Newest sessions")
+            newest = df(live_sim.newest_sessions(db, 15))
+            if newest.empty:
+                st.info("No sessions yet.")
+            else:
+                st.dataframe(newest, width="stretch")
+            if s["sessions_last_hour"] == 0:
+                st.info("Nothing in the last hour. Start the simulator to see live updates.")
+            st.caption(f"Refreshed {live_sim.utcnow():%H:%M:%S} UTC")
+        st.session_state["_live_drawn"] = True      # later refreshes redraw in place, without a skeleton
 
     live_panel()
     _footer()
@@ -888,8 +1033,7 @@ elif page == PAGES[8]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[9]:
-    st.title("Capacity planning")
-    st.caption("Where to add chargers: over-used, reliable stations are candidates. Synthetic data.")
+    page_header("Capacity planning", "Where to add chargers: over-used, reliable stations are candidates. Synthetic data.")
     guard("charging_sessions", "stations")
     with st.expander("Formulas used"):
         st.markdown(
@@ -899,43 +1043,44 @@ elif page == PAGES[9]:
             "the station's sessions; a repeated fault = 3+ failures on a connector within 24 h.\n"
             "- **Recommendation**: reliability < 50 -> repair first; over-used and reliability >= 80 -> add "
             "chargers; over-used and reliability < 80 -> fix reliability, then add; under-used -> promote or relocate.")
-    cap = df(q(olap.capacity_planning))
-    if cap.empty:
-        st.warning("No station data. Run the data generator first.")
-    else:
-        cap["station_id"] = cap["station_id"].astype(str)
-        st.subheader("Per city")
-        city = (cap.groupby("city").agg(stations=("station_id", "count"), sessions=("sessions", "sum"),
-                avg_utilization_pct=("utilization_pct", "mean"), over_used=("class", lambda s: int((s == "over_used").sum())),
-                under_used=("class", lambda s: int((s == "under_used").sum())),
-                avg_reliability=("reliability_score", "mean"), repeated_faults=("repeated_faults", "sum"))
-                .round(1).reset_index())
-        st.dataframe(city, width="stretch", hide_index=True)
-        figc = px.bar(city.rename(columns={"over_used": "Over-used", "under_used": "Under-used"}), x="city",
-                      y=["Over-used", "Under-used"], barmode="group",
-                      color_discrete_map={"Over-used": CORAL, "Under-used": EMERALD},   # over-used = the signal
-                      labels={"city": "", "value": "Stations", "variable": ""},
-                      title="Over-used vs under-used stations per city")
-        figc.update_layout(**_chart_layout())
-        _plot(figc)
+    with loading("table", "Loading capacity planning"):
+        cap = df(q(olap.capacity_planning))
+        if cap.empty:
+            st.warning("No station data. Run the data generator first.")
+        else:
+            cap["station_id"] = cap["station_id"].astype(str)
+            st.subheader("Per city")
+            city = (cap.groupby("city").agg(stations=("station_id", "count"), sessions=("sessions", "sum"),
+                    avg_utilization_pct=("utilization_pct", "mean"), over_used=("class", lambda s: int((s == "over_used").sum())),
+                    under_used=("class", lambda s: int((s == "under_used").sum())),
+                    avg_reliability=("reliability_score", "mean"), repeated_faults=("repeated_faults", "sum"))
+                    .round(1).reset_index())
+            st.dataframe(city, width="stretch", hide_index=True)
+            figc = px.bar(city.rename(columns={"over_used": "Over-used", "under_used": "Under-used"}), x="city",
+                          y=["Over-used", "Under-used"], barmode="group",
+                          color_discrete_map={"Over-used": CORAL, "Under-used": EMERALD},   # over-used = the signal
+                          labels={"city": "", "value": "Stations", "variable": ""},
+                          title="Over-used vs under-used stations per city")
+            figc.update_layout(**_chart_layout())
+            _plot(figc)
 
-        sel = st.multiselect("Filter by city", sorted(cap["city"].unique()))
-        view = cap[cap["city"].isin(sel)] if sel else cap
-        show = ["station", "city", "station_type", "sessions", "utilization_pct", "failure_rate_pct",
-                "repeated_faults", "reliability_score", "recommendation"]
-        a, b = st.columns(2)
-        with a:
-            st.subheader("Candidates for more chargers")
-            st.dataframe(view[view["recommendation"].isin(["Add chargers", "Fix reliability, then add chargers"])]
-                         .head(15)[show], width="stretch", hide_index=True)
-        with b:
-            st.subheader("Most under-used")
-            st.dataframe(view[view["class"] == "under_used"].sort_values("utilization_pct").head(15)[show],
-                         width="stretch", hide_index=True)
-        st.subheader("All stations")
-        st.dataframe(view[show], width="stretch", hide_index=True)
-        st.download_button("Download CSV", view.drop(columns=["station_id"]).to_csv(index=False),
-                           file_name="capacity_planning.csv", mime="text/csv")
+            sel = st.multiselect("Filter by city", sorted(cap["city"].unique()))
+            view = cap[cap["city"].isin(sel)] if sel else cap
+            show = ["station", "city", "station_type", "sessions", "utilization_pct", "failure_rate_pct",
+                    "repeated_faults", "reliability_score", "recommendation"]
+            a, b = st.columns(2)
+            with a:
+                st.subheader("Candidates for more chargers")
+                st.dataframe(view[view["recommendation"].isin(["Add chargers", "Fix reliability, then add chargers"])]
+                             .head(15)[show], width="stretch", hide_index=True)
+            with b:
+                st.subheader("Most under-used")
+                st.dataframe(view[view["class"] == "under_used"].sort_values("utilization_pct").head(15)[show],
+                             width="stretch", hide_index=True)
+            st.subheader("All stations")
+            st.dataframe(view[show], width="stretch", hide_index=True)
+            st.download_button("Download CSV", view.drop(columns=["station_id"]).to_csv(index=False),
+                               file_name="capacity_planning.csv", mime="text/csv")
     _footer()
 
 
@@ -944,38 +1089,38 @@ elif page == PAGES[9]:
 # ═════════════════════════════════════════════════════════════════════════════
 
 elif page == PAGES[10]:
-    st.title("Forecast and pricing")
-    st.caption("Based on simulated charging sessions.")
+    page_header("Forecast and pricing", "Based on simulated charging sessions.")
     guard("charging_sessions")
-    wide = q(fc.daily_energy_by_city)
-    if wide.empty:
-        st.info("No session data.")
-        st.stop()
-    choice = st.selectbox("City", ["All cities"] + list(wide.columns))
-    series = wide.sum(axis=1) if choice == "All cities" else wide[choice]
+    with loading("chart", "Loading daily energy"):
+        wide = q(fc.daily_energy_by_city)
+        if wide.empty:
+            st.info("No session data.")
+            stop()
+        choice = st.selectbox("City", ["All cities"] + list(wide.columns))
+        series = wide.sum(axis=1) if choice == "All cities" else wide[choice]
 
-    st.subheader("30-day forecast of daily energy (kWh)")
-    st.caption("Method: seasonal-naive. forecast = (mean of last 28 days) x (weekday index from the last 8 weeks). "
-               "Backtest: hide the last 30 days, forecast them, compare.")
-    bt = fc.backtest(series, 30)
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Backtest MAPE (method)", f"{bt['mape']:.1f}%")
-    m2.metric("Backtest MAPE (flat baseline)", f"{bt['baseline_mape']:.1f}%")
-    m3.metric("Forecast horizon", "30 days")
-    future = fc.seasonal_naive_forecast(series, 30)
-    hist = series.tail(120)
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=hist.index, y=hist.values, name="Actual", line=dict(color=EMERALD)))
-    fig.add_trace(go.Scatter(x=bt["forecast"].index, y=bt["forecast"].values, name="Backtest forecast",
-                             line=dict(color=GREYGREEN, dash="dot")))
-    fig.add_trace(go.Scatter(x=future.index, y=future.values, name="Forecast", line=dict(color=CORAL, dash="dash")))
-    fig.update_layout(title=f"Daily energy: {choice}", xaxis_title="Date", yaxis_title="kWh", **_chart_layout())
-    _plot(fig)
-    if bt["mape"] > 25:
-        st.info("High error: a single city has only a few sessions per day, so daily energy is very noisy. "
-                "'All cities' is much more predictable.")
-    st.download_button("Download forecast CSV", future.rename("forecast_kwh").to_csv(),
-                       file_name="forecast.csv", mime="text/csv")
+        st.subheader("30-day forecast of daily energy (kWh)")
+        st.caption("Method: seasonal-naive. forecast = (mean of last 28 days) x (weekday index from the last 8 weeks). "
+                   "Backtest: hide the last 30 days, forecast them, compare.")
+        bt = fc.backtest(series, 30)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Backtest MAPE (method)", f"{bt['mape']:.1f}%")
+        m2.metric("Backtest MAPE (flat baseline)", f"{bt['baseline_mape']:.1f}%")
+        m3.metric("Forecast horizon", "30 days")
+        future = fc.seasonal_naive_forecast(series, 30)
+        hist = series.tail(120)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=hist.index, y=hist.values, name="Actual", line=dict(color=EMERALD)))
+        fig.add_trace(go.Scatter(x=bt["forecast"].index, y=bt["forecast"].values, name="Backtest forecast",
+                                 line=dict(color=GREYGREEN, dash="dot")))
+        fig.add_trace(go.Scatter(x=future.index, y=future.values, name="Forecast", line=dict(color=CORAL, dash="dash")))
+        fig.update_layout(title=f"Daily energy: {choice}", xaxis_title="Date", yaxis_title="kWh", **_chart_layout())
+        _plot(fig)
+        if bt["mape"] > 25:
+            st.info("High error: a single city has only a few sessions per day, so daily energy is very noisy. "
+                    "'All cities' is much more predictable.")
+        st.download_button("Download forecast CSV", future.rename("forecast_kwh").to_csv(),
+                           file_name="forecast.csv", mime="text/csv")
 
     st.divider()
     st.subheader("Dynamic pricing suggestion (rule-based)")
@@ -983,10 +1128,11 @@ elif page == PAGES[10]:
                "hours (and <= 0.7x) -> -10%; otherwise no change.")
     elast = st.slider("Assumed price elasticity of demand", -1.5, 0.0, fc.DEFAULT_ELASTICITY, 0.1,
                       help="Assumption, not measured. -0.5 means a +10% price lowers demand by 5%.")
-    hourly, days = q(fc.hourly_profile, None if choice == "All cities" else choice)
-    pt = fc.pricing_table(hourly, days, elast)
-    st.dataframe(pt.rename(columns={"est_revenue_change_per_day": "ESTIMATED revenue change / day (INR)"}),
-                 width="stretch")
-    st.metric("Estimated net revenue change per day (INR)", f"{pt['est_revenue_change_per_day'].sum():,.0f}")
-    st.caption("This is an estimate that depends entirely on the elasticity assumption above")
+    with loading("table", "Loading hourly profile"):
+        hourly, days = q(fc.hourly_profile, None if choice == "All cities" else choice)
+        pt = fc.pricing_table(hourly, days, elast)
+        st.dataframe(pt.rename(columns={"est_revenue_change_per_day": "ESTIMATED revenue change / day (INR)"}),
+                     width="stretch")
+        st.metric("Estimated net revenue change per day (INR)", f"{pt['est_revenue_change_per_day'].sum():,.0f}")
+        st.caption("This is an estimate that depends entirely on the elasticity assumption above")
     _footer()

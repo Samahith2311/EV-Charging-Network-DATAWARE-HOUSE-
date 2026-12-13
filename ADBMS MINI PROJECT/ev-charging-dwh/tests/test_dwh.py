@@ -868,3 +868,35 @@ def test_forecast_page_has_quiet_simulated_caption(cube_db, monkeypatch):
     at = _goto(_app(cube_db, monkeypatch, demo=True), "Forecast")
     assert any(c.value == "Based on simulated charging sessions." for c in at.caption)
     assert not any("synthetic" in w.value.lower() for w in at.warning)
+
+
+# ── loading experience (splash, skeletons) ──────────────────────────────────
+
+def _html(at):
+    return [str(m.value) for m in at.markdown]
+
+
+def test_splash_shown_once_per_session_and_cleared(cube_db, monkeypatch):
+    at = _app(cube_db, monkeypatch, demo=True)
+    assert not at.exception
+    assert at.session_state["_splash_shown"] is True
+    assert not any('class="ev-splash"' in h for h in _html(at))            # removed once the page was drawn
+    at.run()                                                                # a rerun never shows it again
+    assert not any('class="ev-splash"' in h for h in _html(at))
+
+
+def test_no_skeleton_left_after_any_page_loads(cube_db, monkeypatch):
+    import streamlit as st
+    st.cache_data.clear()                                                   # cold: every block draws a skeleton
+    at = _app(cube_db, monkeypatch, demo=True)
+    for page in PAGES:
+        _goto(at, page)
+        assert not any('class="ev-skel-wrap"' in h for h in _html(at)), page
+        assert not any('class="ev-splash"' in h for h in _html(at)), page
+
+
+def test_splash_cleared_when_a_page_stops_early(db, monkeypatch):
+    db.drop_collection("charging_sessions")                                 # guard() stops the page
+    at = _app(db, monkeypatch, demo=True)
+    assert any("collection is missing" in i.value for i in at.info)
+    assert not any('class="ev-splash"' in h for h in _html(at))
