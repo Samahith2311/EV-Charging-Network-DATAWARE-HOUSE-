@@ -1,15 +1,56 @@
 # EV Charging Network Analytics: ADBMS Data Warehouse (MongoDB)
 
+**Live demo:** https://ev-charging-dataware-1.streamlit.app/
+Read-only dashboard of an EV charging data warehouse for India: usage, peak load, station map, faults,
+query performance and a demand forecast. It can take 10-20 s to wake up on the first visit.
+
 A data warehouse for EV charging sessions in India, built on **MongoDB 8 + PyMongo + Streamlit + Plotly**.
-**Live demo:** https://ev-charging-dataware-1.streamlit.app/ (read-only)
 
 It covers star/galaxy modelling, OLAP (roll-up, drill-down, slice, dice, pivot, cube), time-series
 analysis, an active database layer (triggers, functions, procedures), temporal (SCD Type 2) and spatial
 data, indexing, materialized views, partitioning and measured query optimisation.
 
-Real data: 29,000+ charging stations (BEE India, 29 states and union territories), Hyderabad EV-charging consumption (TSSPDCL) and
-Bengaluru annual consumption (BESCOM). Charging sessions are synthetic (75,000 over 2022-2024) because
-no public session-level data exists.
+**What is real and what is simulated**
+- Real: the charging station list (BEE India, 29,000+ stations in 29 states and union territories), Hyderabad
+  monthly EV-charging consumption (TSSPDCL, via OpenCity) and Bengaluru annual EV-charging figures (BESCOM;
+  the 3 published annual values are copied by hand from the OpenCity table into `ingestion/ingest_real.py`).
+- Simulated: the 75,000 charging sessions (2022-2024) and the 200 stations they use, because no public
+  session-level data exists. Every chart built from sessions (usage, peak load, utilization, faults, forecast)
+  shows simulated data.
+
+## Screenshots
+Taken from the live demo (1440 x 900).
+
+**Overview**: network totals for a date range and the imported real-data counts.
+![Overview](docs/img/overview.png)
+
+**Time analytics, Hourly tab**: sessions by hour of day, peak hours in coral.
+![Time analytics, hourly](docs/img/time-analytics.png)
+
+**Time analytics, Drill-down tab**: OLAP drill-down from year to month to day to hour.
+![Time analytics, drill-down](docs/img/drilldown.png)
+
+**Peak load**: sessions and energy by weekday and hour.
+![Peak load](docs/img/peak-load.png)
+
+**Station utilization**: top stations by sessions and revenue, with city, connector and weekday filters.
+![Station utilization](docs/img/station-utilization.png)
+
+**Geospatial map**: real BEE station locations, default view Karnataka (all of India is one option away).
+![Geospatial map](docs/img/map.png)
+
+**Fault monitoring**: open faults and recorded faults by city; the scan button is disabled on the read-only deployment.
+![Fault monitoring](docs/img/fault-monitoring.png)
+
+**Query performance**: the optimisation experiment (A baseline, B indexes, D materialized views); config C is
+not available on the Atlas free tier.
+![Query performance](docs/img/performance.png)
+
+**Forecast and pricing**: 30-day seasonal-naive forecast with a backtest against a flat baseline.
+![Forecast and pricing](docs/img/forecast.png)
+
+**Trigger demo (terminal)**
+TODO: add `docs/img/demo_trigger.png`, a real screenshot of the terminal output of `python scripts/demo_trigger.py`.
 
 ## Architecture
 
@@ -75,8 +116,10 @@ From the final run (`report/results/`; timings are noisy single-machine numbers)
 - Materialized views were 12x to 84x faster than the unindexed baseline in the last run (27x, 12.7x, 84.1x).
   Indexes helped the one-month range query most (11.7x); the time-series collection helped only time-range
   queries (a 1-day range examines 3.2% of buckets) and was slower on full-history scans.
-- 60 automated tests pass (`python -m pytest tests -q`). The Change Stream trigger was run live on a local
-  single-node replica set.
+- 76 automated tests pass (`python -m pytest tests -q`, last run 2026-12-13). The Change Stream trigger was
+  run live on a local single-node replica set.
+- Config C (the time-series collection) is measured locally only: it is not available on the Atlas free tier,
+  so the live demo shows the A, B and D results.
 - Extras: Live Monitor (simulator), Capacity Planning, Forecast + pricing suggestion, resumable BEE ingestion,
   Atlas export/import: see `docs/deploy.md`.
 
@@ -112,7 +155,9 @@ Rejected rows are logged to `report/results/load_rejects.log`.
 
 Live traffic for the Live Monitor page: `python scripts/simulate_live.py --rate 0.5 --duration 120` (then `--cleanup`).
 
-## Public deployment (Atlas + Streamlit Cloud)
+## Deployment
+The live demo runs on **Streamlit Community Cloud** with **MongoDB Atlas (free tier)**. The app connects with a
+database user that has only the `read` role, and `DEMO_MODE` is on, so the public dashboard cannot write.
 Full guide: [docs/deploy.md](docs/deploy.md). In short:
 - **Main file path** on Streamlit Cloud: `ADBMS MINI PROJECT/ev-charging-dwh/app/dashboard.py`
   (dependencies: `requirements.txt` and theme: `.streamlit/config.toml`, both at the repository root, because
@@ -159,13 +204,3 @@ docs/                   schema, replica set, bitmap note, viva Q&A
 report/                 report chapters
 report/results/        generated outputs (CSV, PNG, markdown)
 ```
-
-## Screenshots
-![Overview](docs/img/overview.png)
-
-![Query performance](docs/img/performance.png)
-
-Still to add (needs your own run):
-- `docs/img/drilldown.png`: Time Analytics drill-down
-- `docs/img/map.png`: map coloured by utilization
-- `docs/img/demo_trigger.png`: terminal output of `scripts/demo_trigger.py`
